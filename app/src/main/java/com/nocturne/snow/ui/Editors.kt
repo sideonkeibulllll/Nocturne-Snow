@@ -134,6 +134,67 @@ fun MemberEditor(
     }
 }
 
+/** 请一位 AI 成员住进来：填名字、简介、头像色，人设可留空用默认模板。 */
+@Composable
+fun AiMemberEditor(
+    onDismiss: () -> Unit,
+    busy: Boolean = false,
+    onSave: (name: String, bio: String, tint: String, persona: String) -> Unit,
+) {
+    val q = LocalQ.current
+    var name by remember { mutableStateOf("") }
+    var bio by remember { mutableStateOf("") }
+    var tint by remember { mutableStateOf("qinglan") }
+    var persona by remember { mutableStateOf("") }
+
+    QSheet(
+        onDismiss = { if (!busy) onDismiss() },
+        title = "请 AI 成员住进来",
+        subtitle = "TA 会自动出现在每位成员的通讯录里，可以和 TA 聊天。",
+    ) {
+        Label("名字")
+        QField(name, { name = it }, Modifier.fillMaxWidth(), placeholder = "这位 AI 成员叫什么")
+        Label("一句话介绍")
+        QField(
+            bio,
+            { bio = it },
+            Modifier.fillMaxWidth(),
+            placeholder = "TA 是怎样的人（可不填）",
+            singleLine = false,
+            maxLines = 2,
+        )
+        Label("头像的颜色")
+        SwatchRow(tint) { tint = it }
+        Label("人设（可留空）")
+        QField(
+            persona,
+            { persona = it.take(com.nocturne.snow.data.AiDefaults.PERSONA_MAX) },
+            Modifier.fillMaxWidth(),
+            placeholder = "留空会用默认人设模板，之后也可以在 TA 的资料页里改",
+            singleLine = false,
+            maxLines = 5,
+        )
+        Text(
+            "强调色与明暗先用默认值，之后在资料页和 AI 设置里随时能改；每位 AI 的人设与配置彼此独立。",
+            style = QType.small,
+            color = q.inkFaint,
+            modifier = Modifier.padding(top = 10.dp),
+        )
+        Spacer(Modifier.height(18.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            QButton(
+                if (busy) "住进来中…" else "住进来",
+                { onSave(name, bio, tint, persona) },
+                variant = BtnVariant.Filled,
+                modifier = Modifier.weight(1f),
+                enabled = name.isNotBlank() && !busy,
+            )
+            QButton("取消", onDismiss, variant = BtnVariant.Tonal, modifier = Modifier.weight(1f), enabled = !busy)
+        }
+        Spacer(Modifier.height(8.dp))
+    }
+}
+
 /** 新建 / 编辑普通联系人（不属于任何成员）。 */
 @Composable
 fun ContactEditor(

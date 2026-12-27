@@ -252,6 +252,7 @@ fun ConversationsTab(
                     confirmText = "删除",
                     onConfirm = {
                         vault.launch {
+                            vault.ai.clearRoundForConversation(member.id, id)
                             val media = store.mediaOf(id)
                             store.deleteConversation(id)
                             store.deleteMedia(media)
@@ -458,10 +459,21 @@ fun ContactsTab(
             if (members.isNotEmpty()) {
                 item { SectionTitle("同住的成员") }
                 items(members, key = { it.id }) { contact ->
+                    val live = vaultMembers.firstOrNull { it.id == contact.memberId }
                     val departed = contact.memberId != null &&
                         vaultMembers.isNotEmpty() &&
-                        vaultMembers.none { it.id == contact.memberId }
-                    ContactRow(contact, if (departed) "已离开的成员" else "同住的成员", onClick = { open(contact) })
+                        live == null
+                    val isAi = !departed && live?.isAi == true
+                    ContactRow(
+                        contact,
+                        when {
+                            departed -> "已离开的成员"
+                            isAi -> "AI 成员"
+                            else -> "同住的成员"
+                        },
+                        isAi = isAi,
+                        onClick = { open(contact) },
+                    )
                 }
             }
             if (others.isNotEmpty()) {
@@ -522,7 +534,13 @@ fun ContactsTab(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ContactRow(contact: Contact, subtitle: String, onClick: () -> Unit, onLongPress: (() -> Unit)? = null) {
+private fun ContactRow(
+    contact: Contact,
+    subtitle: String,
+    isAi: Boolean = false,
+    onClick: () -> Unit,
+    onLongPress: (() -> Unit)? = null,
+) {
     val q = LocalQ.current
     Row(
         Modifier
@@ -541,7 +559,10 @@ private fun ContactRow(contact: Contact, subtitle: String, onClick: () -> Unit, 
         Avatar(contact.name, contact.tint, 40.dp, avatar = contact.avatar)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
-            Text(contact.name, style = QType.sub, color = q.ink, maxLines = 1)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(contact.name, style = QType.sub, color = q.ink, maxLines = 1, modifier = Modifier.weight(1f, fill = false))
+                if (isAi) QTag("AI")
+            }
             Text(subtitle, style = QType.small, color = q.inkFaint, maxLines = 1)
         }
         Icon(QIcons.chevronRight, contentDescription = null, tint = q.inkFaint, modifier = Modifier.size(18.dp))
@@ -562,7 +583,9 @@ fun SelfTab(
     onOpenProfile: () -> Unit,
     onEditSelf: () -> Unit,
     onNewMember: () -> Unit,
+    onNewAiMember: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenAiSettings: () -> Unit,
     onOpenMoments: () -> Unit,
 ) {
     val q = LocalQ.current
@@ -570,6 +593,9 @@ fun SelfTab(
     // 当前成员可见的真实动态数（共享朋友圈里按可见范围过滤后的条数）
     val momentCount by remember(member.id) { vault.observeMomentCount(member.id) }
         .collectAsStateWithLifecycle(initialValue = 0)
+    val aiProfile by remember(member.id) {
+        if (member.isAi) vault.ai.observeProfile(member.id) else kotlinx.coroutines.flow.flowOf(null)
+    }.collectAsStateWithLifecycle(initialValue = null)
     Column(
         Modifier
             .fillMaxSize()
@@ -596,8 +622,22 @@ fun SelfTab(
                 Avatar(member.name, member.tint, 56.dp, avatar = member.avatar)
                 Spacer(Modifier.width(16.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(member.name, style = QType.h2, color = q.ink, maxLines = 1)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(member.name, style = QType.h2, color = q.ink, maxLines = 1, modifier = Modifier.weight(1f, fill = false))
+                        if (member.isAi) QTag("AI")
+                    }
                     Text(member.bio.ifBlank { "还没有介绍" }, style = QType.small, color = q.inkSoft, maxLines = 2)
+                    if (member.isAi) {
+                        val persona = aiProfile?.persona?.trim().orEmpty().ifBlank { com.nocturne.snow.data.AiDefaults.defaultPersonaFor(member.name) }
+                        Text(
+                            persona,
+                            style = QType.small,
+                            color = q.inkFaint,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
                 }
                 Icon(QIcons.chevronRight, contentDescription = "查看我的资料", tint = q.inkFaint, modifier = Modifier.size(18.dp))
             }
@@ -645,6 +685,39 @@ fun SelfTab(
             }
         }
 
+        if (member.isAi) {
+            Panel(Modifier.padding(horizontal = 20.dp).padding(top = 12.dp), padding = 12.dp, color = q.container) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(onClick = onOpenAiSettings)
+                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        Modifier.size(36.dp).clip(CircleShape).background(q.primary.copy(alpha = 0.16f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(QIcons.sparkle, contentDescription = null, tint = q.primary, modifier = Modifier.size(18.dp))
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("AI 设置", style = QType.sub, color = q.ink)
+                        Text(
+                            "模型服务 · 人设与说话方式 · 记忆与主动陪伴",
+                            style = QType.small,
+                            color = q.inkSoft,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Icon(QIcons.chevronRight, contentDescription = "打开 AI 设置", tint = q.inkSoft, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+
         SectionTitle("外观与设置", Modifier.padding(horizontal = 4.dp))
         Panel(Modifier.padding(horizontal = 20.dp), padding = 12.dp) {
             Row(
@@ -686,7 +759,10 @@ fun SelfTab(
                 ) {
                     Avatar(m.name, m.tint, 32.dp, avatar = m.avatar)
                     Spacer(Modifier.width(12.dp))
-                    Text(m.name, style = QType.sub, color = q.ink, modifier = Modifier.weight(1f), maxLines = 1)
+                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(m.name, style = QType.sub, color = q.ink, modifier = Modifier.weight(1f, fill = false), maxLines = 1)
+                        if (m.isAi) QTag("AI")
+                    }
                     if (m.id == member.id) {
                         Text("醒着", style = QType.small, color = q.primary)
                     } else {
@@ -702,6 +778,15 @@ fun SelfTab(
                 variant = BtnVariant.Tonal,
                 size = BtnSize.Sm,
                 icon = QIcons.plus,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
+            QButton(
+                "请 AI 成员住进来",
+                onNewAiMember,
+                variant = BtnVariant.Tonal,
+                size = BtnSize.Sm,
+                icon = QIcons.sparkle,
                 modifier = Modifier.fillMaxWidth(),
             )
         }

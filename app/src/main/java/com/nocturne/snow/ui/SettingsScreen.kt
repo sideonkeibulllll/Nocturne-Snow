@@ -65,6 +65,7 @@ fun SettingsScreen(
     member: Member,
     onBack: () -> Unit,
     onOpenKept: () -> Unit = {},
+    onOpenAiSettings: () -> Unit = {},
 ) {
     val q = LocalQ.current
     val context = LocalContext.current
@@ -138,6 +139,46 @@ fun SettingsScreen(
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState()),
             ) {
+                // AI 设置：只有 AI 身份能配置；人类身份在顶部给一句提示
+                if (member.isAi) {
+                    SectionTitle("AI 设置", Modifier.padding(horizontal = 4.dp))
+                    Panel(Modifier.padding(horizontal = 20.dp), padding = 12.dp) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 56.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(onClick = onOpenAiSettings)
+                                .padding(horizontal = 4.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                Modifier.size(36.dp).clip(CircleShape).background(q.soft),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(QIcons.sparkle, contentDescription = null, tint = q.primary, modifier = Modifier.size(18.dp))
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text("AI 设置", style = QType.sub, color = q.ink)
+                                Text(
+                                    "模型服务 · 人设与说话方式 · 记忆与主动陪伴",
+                                    style = QType.small,
+                                    color = q.inkFaint,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Icon(QIcons.chevronRight, contentDescription = "打开 AI 设置", tint = q.inkFaint, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                } else {
+                    InfoBanner(
+                        "AI 成员的配置：切换到 AI 身份后在这里设置。",
+                        Modifier.padding(horizontal = 20.dp).padding(top = 16.dp),
+                    )
+                }
+
                 // 个性化外观：属于当前醒着的这位成员
                 SectionTitle("个性化外观", Modifier.padding(horizontal = 4.dp))
                 Panel(Modifier.padding(horizontal = 20.dp), padding = 16.dp) {
@@ -194,6 +235,7 @@ fun SettingsScreen(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f, fill = false),
                                 )
+                                if (member.isAi) QTag("AI")
                                 if (member.isAdmin) QTag("管理员") else QTag("普通成员", color = q.inkSoft)
                             }
                         }
@@ -390,8 +432,8 @@ fun SettingsScreen(
                     )
                 }
                 InfoBanner(
-                    "长夜听雪没有申请联网权限，系统层面就无法把这里的数据发出去。" +
-                        "每位成员的对话、图片与录音各自独立保存，只在本机。",
+                    "日常聊天、图片与录音都只留在本机，各成员之间互不相通。" +
+                        "AI 对话会把必要内容发送到你配置的模型服务（默认是本机记忆库端点）；除此之外，应用不会上传任何数据。",
                     Modifier.padding(horizontal = 20.dp).padding(top = 12.dp),
                 )
                 Spacer(Modifier.height(28.dp))

@@ -85,6 +85,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nocturne.snow.data.AiPendingRound
 import com.nocturne.snow.data.Content
 import com.nocturne.snow.data.Member
 import com.nocturne.snow.data.MemberStore
@@ -106,8 +107,9 @@ import java.io.File
 /**
  * 聊天页。
  *
- * 左侧是对方的气泡，右侧是「我」的。没有联网也没有 AI，所以对方的话也由主人来写：
+ * 左侧是对方的气泡，右侧是「我」的。普通联系人的话由主人自己写；
  * 点输入栏最左边的头像，可以在「我」与「TA」之间切换说话的人。
+ * 给 AI 成员发消息时，AI 会在后台生成拟人回复，逐条按节奏出现。
  *
  * readOnly = true 时是封存档案的只读查看：没有输入栏、不能重发、不占键盘高度，
  * 底部换成「解封」与「彻底删除」两个明确操作。
@@ -139,6 +141,15 @@ fun ChatScreen(
     val allMembers by vault.members.collectAsStateWithLifecycle(initialValue = emptyList())
     // 对方联系人仍指向某位成员，但这位成员已经被请离：历史可看，消息发不出去
     val departed = row?.cMemberId != null && allMembers.isNotEmpty() && allMembers.none { it.id == row?.cMemberId }
+    val peerMember = remember(row?.cMemberId, allMembers) {
+        row?.cMemberId?.let { id -> allMembers.firstOrNull { it.id == id } }
+    }
+    val peerIsAi = peerMember?.isAi == true
+    // 当前会话的 AI 待生成 / 失败状态：PENDING 时顶栏显示「正在输入…」，FAILED 时输入栏上方显示可点重试提示
+    val aiRound by remember(conversationId, me.id) { vault.ai.observeRound(me.id, conversationId) }
+        .collectAsStateWithLifecycle(initialValue = null)
+    val aiTyping = peerIsAi && aiRound?.status == AiPendingRound.STATUS_PENDING
+    val aiFailed = !readOnly && peerIsAi && aiRound?.status == AiPendingRound.STATUS_FAILED
     // 事项投票：只观察这位成员自己的库，未定案数量直接来自真实投票数据
     val polls by store.observePolls(conversationId).collectAsStateWithLifecycle(initialValue = emptyList())
     val openPollCount = polls.count { !it.poll.closed }
@@ -194,6 +205,11 @@ fun ChatScreen(
             player.stop()
             recorder.cancel()
         }
+    }
+    // 正打开着这段聊天页：AI 回复落库时不计未读
+    DisposableEffect(conversationId, me.id) {
+        vault.setViewingConversation(me.id, conversationId)
+        onDispose { vault.clearViewingConversation(me.id, conversationId) }
     }
 
     BackHandler(enabled = viewer != null) { viewer = null }
@@ -373,24 +389,36 @@ fun ChatScreen(
                 ) {
                     Avatar(row?.cName ?: "·", row?.cTint ?: "songyan", 36.dp, avatar = row?.cAvatar)
                     Column {
-                        Text(
-                            row?.cName ?: "",
-                            style = QType.sub,
-                            color = q.ink,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                row?.cName ?: "",
+                                style = QType.sub,
+                                color = q.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            if (peerIsAi) QTag("AI")
+                        }
                         if (readOnly) {
                             QTag("已封存 · 只读", modifier = Modifier.padding(top = 2.dp))
                         } else {
                             Text(
                                 when {
                                     departed -> "已离开的成员"
+                                    peerIsAi -> if (aiTyping) "正在输入…" else "AI 成员"
                                     row?.cMemberId != null -> "同住的成员"
                                     else -> "联系人"
                                 },
                                 style = QType.small,
-                                color = if (departed) q.error else q.inkFaint,
+                                color = when {
+                                    departed -> q.error
+                                    aiTyping -> q.primary
+                                    else -> q.inkFaint
+                                },
                             )
                         }
                     }
@@ -480,6 +508,14 @@ fun ChatScreen(
                 if (holding) {
                     RecordingBubble(level = level, elapsedMs = elapsed, cancel = cancelArmed)
                 }
+            }
+
+            // AI 回复失败：不是 AI 的正常消息，不污染上下文；点一下重新生成这一轮
+            if (aiFailed) {
+                AiFailureRow(
+                    reason = aiRound?.reason.orEmpty(),
+                    onRetry = { vault.launch { vault.ai.retry(me.id, conversationId) } },
+                )
             }
 
             /* ---------------- 输入栏（只读档案页换成解封 / 彻底删除） ---------------- */
@@ -742,6 +778,7 @@ fun ChatScreen(
             confirmText = "清空",
             onConfirm = {
                 vault.launch {
+                    vault.ai.clearRoundForConversation(me.id, conversationId)
                     val media = store.mediaOf(conversationId)
                     store.clearMessages(conversationId)
                     store.deleteMedia(media)
@@ -755,6 +792,7 @@ fun ChatScreen(
             confirmText = "删除",
             onConfirm = {
                 vault.launch {
+                    vault.ai.clearRoundForConversation(me.id, conversationId)
                     val media = store.mediaOf(conversationId)
                     store.deleteConversation(conversationId)
                     store.deleteMedia(media)
@@ -783,6 +821,7 @@ fun ChatScreen(
             confirmText = "彻底删除",
             onConfirm = {
                 scope.launch {
+                    runCatching { vault.ai.clearRoundForConversation(me.id, conversationId) }
                     val media = store.mediaOf(conversationId)
                     store.deleteConversation(conversationId)
                     store.deleteMedia(media)
@@ -813,6 +852,42 @@ fun ChatScreen(
 /* ----------------------------------------------------------------------------
  * 气泡
  * ------------------------------------------------------------------------- */
+
+/** AI 回复失败时的可点重试行：不算 AI 消息、不进上下文，只在当前会话里显示。 */
+@Composable
+private fun AiFailureRow(reason: String, onRetry: () -> Unit) {
+    val q = LocalQ.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(q.errorContainer)
+            .clickable(onClick = onRetry)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(QIcons.info, contentDescription = null, tint = q.error, modifier = Modifier.size(18.dp))
+        Column(Modifier.weight(1f)) {
+            Text("没收到回复，点这里重试", style = QType.label, color = q.error)
+            val detail = buildString {
+                if (reason.isNotBlank()) {
+                    append(reason)
+                    append(" · ")
+                }
+                append("去「我 → 设置 → AI 设置」检查服务")
+            }
+            Text(
+                detail,
+                style = QType.small,
+                color = q.inkSoft,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
 
 @Composable
 internal fun DateChip(timestamp: Long) {
@@ -886,6 +961,27 @@ private fun MessageBubble(
             Spacer(Modifier.width(8.dp))
         }
         Column(horizontalAlignment = if (fromMe) Alignment.End else Alignment.Start) {
+            if (message.quoteText.isNotBlank()) {
+                Row(
+                    Modifier
+                        .widthIn(max = 272.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(q.surfaceHigh)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(Modifier.width(2.dp).height(16.dp).clip(CircleShape).background(q.primary))
+                    Text(
+                        message.quoteText,
+                        style = QType.small,
+                        color = q.inkSoft,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+            }
             Column(
                 Modifier
                     .widthIn(max = 272.dp)

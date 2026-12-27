@@ -37,6 +37,8 @@ data class Member(
     @ColumnInfo(defaultValue = "0") val isAdmin: Boolean = false,
     /** 自定义头像文件名（filesDir/avatars/ 下）；空字符串表示沿用色块与名字首字。 */
     @ColumnInfo(defaultValue = "''") val avatar: String = "",
+    /** 是否为 AI 成员：有独立的 AI 配置，人类在私聊里给 TA 发消息会触发拟人回复。 */
+    @ColumnInfo(defaultValue = "0") val isAi: Boolean = false,
 )
 
 @Dao
@@ -117,14 +119,20 @@ interface KeptMessageDao {
         Member::class, KeptMessage::class,
         SharedMoment::class, SharedMomentLike::class, SharedMomentComment::class,
         MemberTag::class, MemberTagLink::class,
+        AiService::class, AiProfile::class, AiPendingRound::class,
+        AiMemory::class, AiExpression::class, AiAffection::class, AiAffectionLog::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = false,
 )
 abstract class SystemDatabase : RoomDatabase() {
     abstract fun memberDao(): MemberDao
     abstract fun keptMessageDao(): KeptMessageDao
     abstract fun sharedMomentDao(): SharedMomentDao
+    abstract fun aiServiceDao(): AiServiceDao
+    abstract fun aiProfileDao(): AiProfileDao
+    abstract fun aiPendingRoundDao(): AiPendingRoundDao
+    abstract fun aiExtrasDao(): AiExtrasDao
 
     companion object {
         /** 版本 1 → 2：成员增加账号密码哈希与管理员标记，首位成员（最早住进来的）成为管理员。 */
@@ -212,6 +220,93 @@ abstract class SystemDatabase : RoomDatabase() {
                 )
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_member_tag_links_tagId` ON `member_tag_links` (`tagId`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_member_tag_links_memberId` ON `member_tag_links` (`memberId`)")
+            }
+        }
+
+        /**
+         * 版本 5 → 6：成员增加 AI 标记；新增模型服务、AI 配置、待生成/失败轮次，
+         * 以及给后续记忆/表达库/好感度预留的表。只加列建表，不动旧成员、旧对话与旧朋友圈数据。
+         */
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `members` ADD COLUMN `isAi` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `ai_services` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`name` TEXT NOT NULL, `baseUrl` TEXT NOT NULL, `apiKey` TEXT NOT NULL, " +
+                        "`model` TEXT NOT NULL, `mode` TEXT NOT NULL, `isDefault` INTEGER NOT NULL, " +
+                        "`builtin` INTEGER NOT NULL, `builtinKey` TEXT NOT NULL DEFAULT '', `createdAt` INTEGER NOT NULL)",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `ai_profiles` (" +
+                        "`memberId` INTEGER NOT NULL, `persona` TEXT NOT NULL, `aliases` TEXT NOT NULL, " +
+                        "`replyLength` TEXT NOT NULL, `typingSpeed` TEXT NOT NULL, `typoLevel` TEXT NOT NULL, " +
+                        "`quoteReply` INTEGER NOT NULL, `groupProactive` INTEGER NOT NULL, `learnExpressions` INTEGER NOT NULL, " +
+                        "`autoMemory` INTEGER NOT NULL, `proactiveEnabled` INTEGER NOT NULL, `proactiveLevel` TEXT NOT NULL, " +
+                        "`activeStart` TEXT NOT NULL, `activeEnd` TEXT NOT NULL, `useCustomService` INTEGER NOT NULL, " +
+                        "`serviceId` INTEGER, `modelOverride` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`memberId`), " +
+                        "FOREIGN KEY(`memberId`) REFERENCES `members`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `ai_pending_rounds` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`aiMemberId` INTEGER NOT NULL, `humanMemberId` INTEGER NOT NULL, `conversationId` INTEGER NOT NULL, " +
+                        "`createdAt` INTEGER NOT NULL, `lastAt` INTEGER NOT NULL, `lastHumanMessageId` INTEGER NOT NULL, " +
+                        "`status` TEXT NOT NULL, `reason` TEXT NOT NULL, `replyJson` TEXT NOT NULL, `sentCount` INTEGER NOT NULL, " +
+                        "FOREIGN KEY(`aiMemberId`) REFERENCES `members`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE, " +
+                        "FOREIGN KEY(`humanMemberId`) REFERENCES `members`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_ai_pending_rounds_aiMemberId_humanMemberId_conversationId` " +
+                        "ON `ai_pending_rounds` (`aiMemberId`, `humanMemberId`, `conversationId`)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_pending_rounds_humanMemberId` ON `ai_pending_rounds` (`humanMemberId`)")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `ai_memories` (" +
+                        "`aiMemberId` INTEGER NOT NULL, `humanMemberId` INTEGER NOT NULL, " +
+                        "`profile` TEXT NOT NULL, `summary` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`aiMemberId`, `humanMemberId`), " +
+                        "FOREIGN KEY(`aiMemberId`) REFERENCES `members`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE, " +
+                        "FOREIGN KEY(`humanMemberId`) REFERENCES `members`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_memories_humanMemberId` ON `ai_memories` (`humanMemberId`)")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `ai_expressions` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`aiMemberId` INTEGER NOT NULL, `humanMemberId` INTEGER NOT NULL, " +
+                        "`situation` TEXT NOT NULL, `expression` TEXT NOT NULL, `source` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, " +
+                        "FOREIGN KEY(`aiMemberId`) REFERENCES `members`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE, " +
+                        "FOREIGN KEY(`humanMemberId`) REFERENCES `members`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_ai_expressions_aiMemberId_humanMemberId` " +
+                        "ON `ai_expressions` (`aiMemberId`, `humanMemberId`)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_expressions_humanMemberId` ON `ai_expressions` (`humanMemberId`)")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `ai_affection` (" +
+                        "`aiMemberId` INTEGER NOT NULL, `humanMemberId` INTEGER NOT NULL, " +
+                        "`score` REAL NOT NULL, `lastChatAt` INTEGER NOT NULL, `lastGainDay` TEXT NOT NULL, " +
+                        "`todayGain` REAL NOT NULL, `lastDecayDay` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`aiMemberId`, `humanMemberId`), " +
+                        "FOREIGN KEY(`aiMemberId`) REFERENCES `members`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE, " +
+                        "FOREIGN KEY(`humanMemberId`) REFERENCES `members`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_affection_humanMemberId` ON `ai_affection` (`humanMemberId`)")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `ai_affection_logs` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`aiMemberId` INTEGER NOT NULL, `humanMemberId` INTEGER NOT NULL, " +
+                        "`delta` REAL NOT NULL, `reason` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, " +
+                        "FOREIGN KEY(`aiMemberId`) REFERENCES `members`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE, " +
+                        "FOREIGN KEY(`humanMemberId`) REFERENCES `members`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_ai_affection_logs_aiMemberId_humanMemberId` " +
+                        "ON `ai_affection_logs` (`aiMemberId`, `humanMemberId`)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_affection_logs_humanMemberId` ON `ai_affection_logs` (`humanMemberId`)")
             }
         }
     }

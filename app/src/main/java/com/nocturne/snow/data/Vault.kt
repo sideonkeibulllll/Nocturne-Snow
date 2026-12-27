@@ -40,21 +40,30 @@ class Vault(context: Context) {
 
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("system", Context.MODE_PRIVATE)
-    private val systemDb = Room.databaseBuilder(app, SystemDatabase::class.java, "system.db")
+    internal val systemDb = Room.databaseBuilder(app, SystemDatabase::class.java, "system.db")
         .addMigrations(
             SystemDatabase.MIGRATION_1_2,
             SystemDatabase.MIGRATION_2_3,
             SystemDatabase.MIGRATION_3_4,
             SystemDatabase.MIGRATION_4_5,
+            SystemDatabase.MIGRATION_5_6,
         )
         .build()
-    private val memberDao = systemDb.memberDao()
+    internal val memberDao = systemDb.memberDao()
     private val keptDao = systemDb.keptMessageDao()
     private val sharedDao = systemDb.sharedMomentDao()
+    internal val aiServiceDao = systemDb.aiServiceDao()
+    internal val aiProfileDao = systemDb.aiProfileDao()
+    internal val aiPendingDao = systemDb.aiPendingRoundDao()
+    internal val aiExtrasDao = systemDb.aiExtrasDao()
     private val momentMigrationLock = Mutex()
+    private val aiCreateLock = Mutex()
 
     /** 应用级协程作用域：离开聊天页之后还要落草稿、关数据库，都用它。 */
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** AI 成员的配置与私聊回复编排。 */
+    val ai: AiEngine = AiEngine(this)
 
     private val _phase = MutableStateFlow(Phase.Loading)
     val phase: StateFlow<Phase> = _phase
@@ -89,12 +98,33 @@ class Vault(context: Context) {
         _pendingShare.value = uri
     }
 
+    private val viewingLock = Any()
+    private val _viewing = MutableStateFlow<Map<Long, Long>>(emptyMap())
+
+    /** 界面登记「当前正打开着哪位成员的哪段私聊」：AI 回复落库时据此决定是否计未读。 */
+    fun setViewingConversation(memberId: Long, conversationId: Long) {
+        synchronized(viewingLock) {
+            _viewing.value = _viewing.value + (memberId to conversationId)
+        }
+    }
+
+    fun clearViewingConversation(memberId: Long, conversationId: Long) {
+        synchronized(viewingLock) {
+            val current = _viewing.value
+            if (current[memberId] == conversationId) _viewing.value = current - memberId
+        }
+    }
+
+    fun isViewingConversation(memberId: Long, conversationId: Long): Boolean =
+        _viewing.value[memberId] == conversationId
+
     /** 已打开的成员世界（按最近使用淘汰，当前成员永不被淘汰）。 */
     private val cache = LinkedHashMap<Long, MemberStore>(4, 0.75f, true)
 
     init {
         scope.launch {
             runCatching { ensureAdminExists() }
+            runCatching { ai.ensureBuiltinService() }
             val onboarded = prefs.getBoolean(KEY_ONBOARDED, false)
             val saved = prefs.getLong(KEY_ACTIVE, -1L)
             val first = memberDao.byId(saved) ?: memberDao.all().firstOrNull()
@@ -589,7 +619,11 @@ class Vault(context: Context) {
         runCatching { backfillLegacyGroups(store) }.onFailure { Log.w(TAG, "backfill legacy groups failed", it) }
         // 升级后首次进入 Ready：把旧的朋友圈数据迁入共享表（失败不影响启动，下次再试）
         runCatching { migrateLegacyMomentsIfNeeded() }.onFailure { Log.w(TAG, "migrate legacy moments failed", it) }
+        // 默认 AI 成员「麦麦」只自动入住一次；之后被请走不会自动重建
+        runCatching { ensureDefaultAiIfNeeded() }.onFailure { Log.w(TAG, "ensure default ai failed", it) }
         _phase.value = Phase.Ready
+        // 上次杀 App 时没来得及回复的 AI 轮次：24 小时内补生成一次
+        runCatching { ai.recoverOnStartup() }.onFailure { Log.w(TAG, "recover ai rounds failed", it) }
     }
 
     /** 让某位成员世界的通讯录与 system.db 里的全部同住成员保持一致。 */
@@ -643,6 +677,66 @@ class Vault(context: Context) {
         return true
     }
 
+    /**
+     * 请一位 AI 成员住进来：和普通成员一样同步通讯录与全员群，同时写入独立的 AI 配置。
+     * [persona] 留空时用默认人设模板（把模板里的名字换成新成员的名字）。
+     */
+    suspend fun createAiMember(
+        name: String,
+        bio: String,
+        tint: String,
+        accent: String = "qinglan",
+        mode: String = "SYSTEM",
+        avatar: String = "",
+        persona: String = "",
+    ): Boolean {
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) return false
+        val now = System.currentTimeMillis()
+        val id = memberDao.insert(
+            Member(
+                name = cleanName,
+                bio = bio.trim(),
+                tint = tint,
+                accent = accent,
+                mode = mode,
+                createdAt = now,
+                isAdmin = false,
+                avatar = avatar,
+                isAi = true,
+            ),
+        )
+        if (id <= 0L) return false
+        aiProfileDao.upsert(
+            AiProfile(
+                memberId = id,
+                persona = persona.trim().ifEmpty { AiDefaults.defaultPersonaFor(cleanName) },
+                updatedAt = now,
+            ),
+        )
+        syncAllWorldsDefaults()
+        return true
+    }
+
+    /** 新用户完成引导后 / 老版本升级后第一次进入 Ready 时自动请「麦麦」入住；只做一次。 */
+    private suspend fun ensureDefaultAiIfNeeded() = aiCreateLock.withLock {
+        if (prefs.getBoolean(KEY_DEFAULT_AI_CREATED, false)) return@withLock
+        if (memberDao.all().any { it.isAi }) {
+            prefs.edit().putBoolean(KEY_DEFAULT_AI_CREATED, true).apply()
+            return@withLock
+        }
+        val ok = createAiMember(
+            name = AiDefaults.DEFAULT_AI_NAME,
+            bio = AiDefaults.DEFAULT_AI_BIO,
+            tint = AiDefaults.DEFAULT_AI_TINT,
+            accent = "qinglan",
+            mode = "SYSTEM",
+            avatar = "",
+            persona = AiDefaults.DEFAULT_PERSONA,
+        )
+        if (ok) prefs.edit().putBoolean(KEY_DEFAULT_AI_CREATED, true).apply()
+    }
+
     suspend fun updateMember(member: Member) {
         if (member.name.isBlank()) return
         // 密码与管理员身份只走各自的专用方法，避免旧界面副本把新改的值覆盖回去
@@ -691,6 +785,8 @@ class Vault(context: Context) {
             }.getOrDefault(false)
             if (!approved) return DeleteMemberResult.NEEDS_VOTE
         }
+        // 清掉与 TA 相关的 AI 配置、待生成/失败记录、记忆/表达/好感度与未完成回复
+        runCatching { ai.purgeMemberData(id) }.onFailure { Log.w(TAG, "purge ai data of member $id failed", it) }
         // 删除前先打开 TA 自己的世界，把其中所有私聊与群聊的纯文字暗存；失败不影响删除主流程
         runCatching {
             val targetStore = open(target)
@@ -842,6 +938,10 @@ class Vault(context: Context) {
                 )
                 if (departed) throw ContactGoneException()
                 mirror(store, message)
+                // 人类以「我」的身份给 AI 成员发消息：交给 AI 回复编排（文字/图片/语音/表情都会走这里）
+                if (speakAs == null) {
+                    memberDao.byId(store.memberId)?.let { owner -> ai.onHumanMessage(owner, store, message) }
+                }
                 message
             }
         }
@@ -876,6 +976,9 @@ class Vault(context: Context) {
             store.finalize(messageId, Content.Image(file), System.currentTimeMillis())
             val sent = store.message(messageId) ?: return false
             mirror(store, sent)
+            if (sent.senderContactId == null) {
+                memberDao.byId(store.memberId)?.let { owner -> ai.onHumanMessage(owner, store, sent) }
+            }
             true
         } catch (e: Exception) {
             store.markFailed(messageId)
@@ -1340,6 +1443,18 @@ class Vault(context: Context) {
      */
     private suspend fun mirror(store: MemberStore, message: Message) {
         val me = _active.value ?: return
+        mirrorWith(me, store, message)
+    }
+
+    /** 打开某位成员的世界（供 AI 回复编排在后台写入与镜像使用）。 */
+    internal fun openWorld(member: Member): MemberStore = open(member)
+
+    /** 明确指定来源成员世界，把一条消息镜像到对端成员世界（不依赖此刻谁醒着）。 */
+    internal suspend fun mirrorMessageFrom(owner: Member, store: MemberStore, message: Message) {
+        mirrorWith(owner, store, message)
+    }
+
+    private suspend fun mirrorWith(me: Member, store: MemberStore, message: Message) {
         val conversation = store.conversation(message.conversationId) ?: return
         val contact = store.contact(conversation.contactId) ?: return
         val targetId = contact.memberId ?: return
@@ -1363,6 +1478,7 @@ class Vault(context: Context) {
             text = message.text,
             createdAt = message.createdAt,
             unread = fromContact,
+            quoteText = message.quoteText,
         )
     }
 
@@ -1422,5 +1538,6 @@ class Vault(context: Context) {
         private const val KEY_SECURE_RESET = "secure_screen_reset_once"
         private const val KEY_GATE = "gate_before_switch"
         private const val KEY_MOMENTS_MIGRATED = "moments_migrated_v1"
+        private const val KEY_DEFAULT_AI_CREATED = "default_ai_created"
     }
 }

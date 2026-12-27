@@ -89,6 +89,7 @@ fun IdentityPanel(
     onSwitch: (Member) -> Unit,
     onEditMember: (Member) -> Unit,
     onNewMember: () -> Unit,
+    onNewAiMember: () -> Unit = {},
     onOpenDefaultGroup: () -> Unit = {},
 ) {
     val members by vault.members.collectAsStateWithLifecycle()
@@ -145,6 +146,14 @@ fun IdentityPanel(
                 onNewMember,
                 variant = BtnVariant.Tonal,
                 icon = QIcons.plus,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
+            QButton(
+                "请 AI 成员住进来",
+                onNewAiMember,
+                variant = BtnVariant.Tonal,
+                icon = QIcons.sparkle,
                 modifier = Modifier.fillMaxWidth(),
             )
         }
@@ -309,6 +318,7 @@ private fun MemberRow(
                     maxLines = 1,
                     modifier = Modifier.weight(1f, fill = false),
                 )
+                if (member.isAi) QTag("AI")
                 if (member.isAdmin) QTag("管理员", color = q.primary)
             }
             Text(

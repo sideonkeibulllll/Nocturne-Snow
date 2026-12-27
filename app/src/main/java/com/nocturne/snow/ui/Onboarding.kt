@@ -115,8 +115,8 @@ fun OnboardingFlow(
                             Text("01 · 建立空间", style = QType.over, color = q.primary)
                             Text(Vault.DEFAULT_NAME, style = QType.display, color = q.ink)
                             Text(
-                                "一个只住在这台手机里的聊天空间。它没有联网权限，" +
-                                    "这里说过的话不会被带出去，也没有人能替你看见。",
+                                "一个只住在这台手机里的聊天空间。日常聊天只留在这里；" +
+                                    "AI 成员的对话会发往你配置的模型服务。",
                                 style = QType.body,
                                 color = q.inkSoft,
                             )

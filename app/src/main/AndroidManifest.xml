@@ -2,10 +2,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!--
-      唯一的权限：录语音消息时用麦克风。
-      刻意不声明 INTERNET：这个应用在系统层面无法联网，这里的话出不去。
+      权限：录语音消息时用麦克风；AI 对话调用主人配置的模型服务时需要联网。
+      日常聊天仍只保存在本机；只有 AI 对话会把必要内容发往配置的模型服务地址。
     -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:name=".NocturneApp"
@@ -16,6 +17,7 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
         android:supportsRtl="true"
+        android:usesCleartextTraffic="true"
         android:theme="@style/Theme.Nocturne">
 
         <activity

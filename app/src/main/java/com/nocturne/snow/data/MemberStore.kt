@@ -239,6 +239,7 @@ class MemberStore(
         createdAt: Long,
         unread: Boolean,
         status: String = Message.STATUS_SENT,
+        quoteText: String = "",
     ): Message {
         var insertedId = 0L
         db.withTransaction {
@@ -253,6 +254,7 @@ class MemberStore(
                     durationMs = durationOf(content),
                     createdAt = createdAt,
                     status = status,
+                    quoteText = quoteText,
                 ),
             )
             val conv = conversations.byId(conversationId) ?: return@withTransaction
@@ -381,6 +383,9 @@ class MemberStore(
 
     suspend fun message(id: Long): Message? = messages.byId(id)
 
+    /** 当前成员世界里某段私聊的全部消息（按时间顺序），AI 上下文与待生成检查用。 */
+    suspend fun allMessages(conversationId: Long): List<Message> = messages.allOf(conversationId)
+
     suspend fun contactByMemberId(memberId: Long): Contact? = contacts.byMemberId(memberId)
 
     suspend fun conversationByContact(contactId: Long): Conversation? = conversations.byContactId(contactId)
@@ -398,6 +403,7 @@ class MemberStore(
         text: String,
         createdAt: Long,
         unread: Boolean,
+        quoteText: String = "",
     ) {
         db.withTransaction {
             messages.insert(
@@ -409,6 +415,7 @@ class MemberStore(
                     media = mediaName,
                     durationMs = durationMs,
                     createdAt = createdAt,
+                    quoteText = quoteText,
                 ),
             )
             val preview = when (kind) {

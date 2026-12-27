@@ -86,6 +86,8 @@ fun MemberSpace(
     var pendingGroupPolls by remember { mutableStateOf(false) }
     var selfProfile by rememberSaveable { mutableStateOf(false) }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
+    // AI 设置（全屏，从 AI 身份的「我」页或设置页滑入）
+    var aiSettingsOpen by rememberSaveable { mutableStateOf(false) }
     // 解包查看已删除的文字（全屏，从设置页滑入）
     var keptOpen by rememberSaveable { mutableStateOf(false) }
     var contactProfileId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -190,7 +192,9 @@ fun MemberSpace(
                         onOpenProfile = { selfProfile = true },
                         onEditSelf = { editor = EditorRequest.EditMember(member) },
                         onNewMember = { editor = EditorRequest.NewMember },
+                        onNewAiMember = { editor = EditorRequest.NewAiMember },
                         onOpenSettings = { settingsOpen = true },
+                        onOpenAiSettings = { aiSettingsOpen = true },
                         onOpenMoments = { tab = 2 },
                     )
                 }
@@ -351,6 +355,7 @@ fun MemberSpace(
         modifier = Modifier.fillMaxSize(),
     ) {
         SelfProfileScreen(
+            vault = vault,
             member = member,
             store = store,
             onBack = { selfProfile = false },
@@ -372,6 +377,21 @@ fun MemberSpace(
             member = member,
             onBack = { settingsOpen = false },
             onOpenKept = { keptOpen = true },
+            onOpenAiSettings = { aiSettingsOpen = true },
+        )
+    }
+
+    // AI 设置：从 AI 身份的「我」页或设置页滑入，盖在它们之上；返回键回到上一层
+    AnimatedVisibility(
+        visible = aiSettingsOpen,
+        enter = slideInHorizontally(tween(380, easing = QEase.emphasized)) { it } + fadeIn(tween(200)),
+        exit = slideOutHorizontally(tween(220, easing = QEase.accel)) { it } + fadeOut(tween(160)),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        AiSettingsScreen(
+            vault = vault,
+            member = member,
+            onBack = { aiSettingsOpen = false },
         )
     }
 
@@ -401,6 +421,7 @@ fun MemberSpace(
                 store = store,
                 contactId = cid,
                 members = members,
+                vault = vault,
                 onBack = { contactProfileId = null },
                 onGone = { contactProfileId = null },
                 onMessage = { contact ->
@@ -474,6 +495,7 @@ fun MemberSpace(
             },
             onEditMember = { editor = EditorRequest.EditMember(it) },
             onNewMember = { editor = EditorRequest.NewMember },
+            onNewAiMember = { editor = EditorRequest.NewAiMember },
             onOpenDefaultGroup = {
                 panel = false
                 vault.launch {
@@ -532,6 +554,24 @@ fun MemberSpace(
                             val ok = vault.createMember(trimmed, bio, tint, accent, mode, avatar)
                             if (!ok && avatar.isNotEmpty()) ImageStore.deleteAvatar(context, avatar)
                             ok
+                        }
+                    },
+                    success = "「$trimmed」住进来了",
+                    failure = "没能请进来，名字不能为空或写入失败",
+                )
+            },
+        )
+        EditorRequest.NewAiMember -> AiMemberEditor(
+            onDismiss = { editor = null },
+            busy = saving,
+            onSave = { name, bio, tint, persona ->
+                val trimmed = name.trim()
+                submitEditor(
+                    action = {
+                        if (trimmed.isBlank()) {
+                            false
+                        } else {
+                            vault.createAiMember(trimmed, bio, tint, persona = persona)
                         }
                     },
                     success = "「$trimmed」住进来了",
@@ -644,6 +684,7 @@ fun MemberSpace(
                     searchOpen = false
                     selfProfile = false
                     settingsOpen = false
+                    aiSettingsOpen = false
                     keptOpen = false
                     contactProfileId = null
                     groupChatId = null
@@ -679,6 +720,7 @@ fun MemberSpace(
 
 sealed interface EditorRequest {
     data object NewMember : EditorRequest
+    data object NewAiMember : EditorRequest
     data class EditMember(val member: Member) : EditorRequest
     data object NewContact : EditorRequest
     data class EditContact(val contact: Contact) : EditorRequest

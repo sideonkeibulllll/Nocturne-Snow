@@ -25,6 +25,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nocturne.snow.data.Contact
@@ -32,6 +33,7 @@ import com.nocturne.snow.data.ContactStats
 import com.nocturne.snow.data.Member
 import com.nocturne.snow.data.MemberStats
 import com.nocturne.snow.data.MemberStore
+import com.nocturne.snow.data.Vault
 import com.nocturne.snow.theme.LocalQ
 import com.nocturne.snow.theme.QIcons
 import com.nocturne.snow.theme.QType
@@ -45,6 +47,7 @@ import java.time.ZoneId
 /** 自己资料页：真实统计、当前外观、编辑资料、去切换身份（仍走 requestPanel 流程）。 */
 @Composable
 fun SelfProfileScreen(
+    vault: Vault,
     member: Member,
     store: MemberStore,
     onBack: () -> Unit,
@@ -53,6 +56,13 @@ fun SelfProfileScreen(
 ) {
     val q = LocalQ.current
     val stats by store.observeStats().collectAsStateWithLifecycle(initialValue = MemberStats())
+    val aiProfile by remember(member.id) {
+        if (member.isAi) vault.ai.observeProfile(member.id) else kotlinx.coroutines.flow.flowOf(null)
+    }.collectAsStateWithLifecycle(initialValue = null)
+    var personaEditing by remember { mutableStateOf(false) }
+    val persona = aiProfile?.persona?.trim().orEmpty().ifBlank {
+        com.nocturne.snow.data.AiDefaults.defaultPersonaFor(member.name)
+    }
 
     BackHandler { onBack() }
 
@@ -72,7 +82,10 @@ fun SelfProfileScreen(
         ) {
             Avatar(member.name, member.tint, 72.dp, avatar = member.avatar)
             Spacer(Modifier.height(14.dp))
-            Text(member.name, style = QType.h2, color = q.ink, maxLines = 1)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(member.name, style = QType.h2, color = q.ink, maxLines = 1)
+                if (member.isAi) QTag("AI")
+            }
             Text(
                 member.bio.ifBlank { "还没有介绍" },
                 style = QType.small,
@@ -87,6 +100,27 @@ fun SelfProfileScreen(
                 color = q.inkFaint,
                 modifier = Modifier.padding(top = 10.dp),
             )
+        }
+
+        if (member.isAi) {
+            SectionTitle("人设", Modifier.padding(horizontal = 4.dp))
+            Panel(Modifier.padding(horizontal = 20.dp), padding = 16.dp) {
+                Text("人设提示词", style = QType.label, color = q.inkSoft)
+                Text(
+                    persona,
+                    style = QType.body,
+                    color = q.ink,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+                Spacer(Modifier.height(12.dp))
+                QButton(
+                    "编辑人设",
+                    { personaEditing = true },
+                    variant = BtnVariant.Tonal,
+                    size = BtnSize.Sm,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
 
         SectionTitle("此刻的足迹", Modifier.padding(horizontal = 4.dp))
@@ -131,6 +165,15 @@ fun SelfProfileScreen(
         )
         Spacer(Modifier.height(24.dp))
     }
+
+    if (personaEditing) {
+        PersonaEditorSheet(
+            vault = vault,
+            memberId = member.id,
+            initial = persona,
+            onDismiss = { personaEditing = false },
+        )
+    }
 }
 
 /**
@@ -144,6 +187,7 @@ fun ContactProfileScreen(
     store: MemberStore,
     contactId: Long,
     members: List<Member> = emptyList(),
+    vault: Vault? = null,
     onBack: () -> Unit,
     onGone: () -> Unit,
     onMessage: (Contact) -> Unit,
@@ -175,6 +219,14 @@ fun ContactProfileScreen(
     }
     // 联系人还指向某位成员，但这位成员已经被请离：只保留历史，不提供编辑/删除
     val departed = c.memberId != null && members.isNotEmpty() && members.none { it.id == c.memberId }
+    val peerMember = c.memberId?.let { id -> members.firstOrNull { it.id == id } }
+    val isAi = !departed && peerMember?.isAi == true
+    val aiProfile by remember(peerMember?.id, vault) {
+        if (vault != null && isAi) vault.ai.observeProfile(peerMember!!.id) else kotlinx.coroutines.flow.flowOf(null)
+    }.collectAsStateWithLifecycle(initialValue = null)
+    val personaSummary = aiProfile?.persona?.trim().orEmpty().ifBlank {
+        com.nocturne.snow.data.AiDefaults.defaultPersonaFor(peerMember?.name ?: c.name)
+    }
 
     Column(
         Modifier
@@ -209,6 +261,18 @@ fun ContactProfileScreen(
                     textAlign = TextAlign.Center,
                     modifier = Modifier.padding(horizontal = 32.dp).padding(top = 10.dp),
                 )
+            } else if (isAi) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    QTag("AI")
+                    QTag("同住成员", color = q.inkSoft)
+                }
+                Text(
+                    "TA 是住在长夜听雪的 AI 成员，人设由 TA 自己维护。",
+                    style = QType.small,
+                    color = q.inkFaint,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 32.dp).padding(top = 10.dp),
+                )
             } else if (c.memberId != null) {
                 QTag("同住成员")
                 Text(
@@ -220,6 +284,27 @@ fun ContactProfileScreen(
                 )
             } else {
                 QTag("联系人")
+            }
+        }
+
+        if (isAi) {
+            SectionTitle("人设简介", Modifier.padding(horizontal = 4.dp))
+            Panel(Modifier.padding(horizontal = 20.dp), padding = 16.dp) {
+                Text(
+                    personaSummary,
+                    style = QType.body,
+                    color = q.ink,
+                    maxLines = 5,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            SectionTitle("与 TA 的关系", Modifier.padding(horizontal = 4.dp))
+            Panel(Modifier.padding(horizontal = 20.dp), padding = 16.dp) {
+                Text(
+                    "好感度与关系记录会在下一段接入，每位人类成员独立计算，初始为 30（初识）。",
+                    style = QType.small,
+                    color = q.inkSoft,
+                )
             }
         }
 

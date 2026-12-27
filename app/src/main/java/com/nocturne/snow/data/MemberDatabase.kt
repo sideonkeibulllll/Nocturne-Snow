@@ -89,6 +89,8 @@ data class Message(
     val createdAt: Long,
     /** SENDING / SENT / FAILED。图片在落盘期间会短暂处于 SENDING。 */
     val status: String = STATUS_SENT,
+    /** AI 引用回复时，第一条气泡上方显示的对方原话摘要；空字符串表示不引用。 */
+    @ColumnInfo(defaultValue = "''") val quoteText: String = "",
 ) {
     val fromMe: Boolean get() = senderContactId == null
 
@@ -1139,7 +1141,7 @@ interface MomentDao {
         Sticker::class,
         Moment::class, MomentLike::class, MomentComment::class,
     ],
-    version = 9,
+    version = 10,
     exportSchema = false,
 )
 abstract class MemberDatabase : RoomDatabase() {
@@ -1359,8 +1361,18 @@ abstract class MemberDatabase : RoomDatabase() {
             }
         }
 
+        /** 版本 9 → 10：消息增加引用回复摘要列，只加列不动旧消息数据。 */
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `messages` ADD COLUMN `quoteText` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         val MIGRATIONS: Array<Migration> =
-            arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
+            arrayOf(
+                MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5,
+                MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10,
+            )
     }
 }
 

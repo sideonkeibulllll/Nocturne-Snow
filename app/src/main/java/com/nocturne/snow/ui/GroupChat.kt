@@ -216,6 +216,7 @@ fun GroupChatScreen(
     val contactMap = remember(contacts) { contacts.associateBy { it.id } }
     // 群成员里联系人仍指向某位成员、但这位成员已经被请离：显示为「已离开」，发送仍不影响其他人
     val vaultMembers by vault.members.collectAsStateWithLifecycle(initialValue = emptyList())
+    val aiMemberIds = remember(vaultMembers) { vaultMembers.filter { it.isAi }.map { it.id }.toSet() }
     val departedIds = remember(members, vaultMembers) {
         if (vaultMembers.isEmpty()) {
             emptySet()
@@ -780,7 +781,11 @@ fun GroupChatScreen(
                 SpeakerRow(
                     contact.name,
                     contact.tint,
-                    if (contact.id in departedIds) "已离开的成员" else "群成员",
+                    when {
+                        contact.id in departedIds -> "已离开的成员"
+                        contact.memberId?.let { it in aiMemberIds } == true -> "AI 成员"
+                        else -> "群成员"
+                    },
                     selected = speaker == contact.id,
                     avatar = contact.avatar,
                 ) {
@@ -941,6 +946,8 @@ private fun GroupManageSheet(
 ) {
     val q = LocalQ.current
     val toast = LocalToast.current
+    val vaultMembers by vault.members.collectAsStateWithLifecycle(initialValue = emptyList())
+    val aiMemberIds = remember(vaultMembers) { vaultMembers.filter { it.isAi }.map { it.id }.toSet() }
     var name by remember(group.id) { mutableStateOf(group.name) }
     val memberIds = remember(members) { members.map { it.id }.toSet() }
     val candidates = contacts.filter { it.id !in memberIds }
@@ -1000,6 +1007,10 @@ private fun GroupManageSheet(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            if (me.isAi) {
+                QTag("AI")
+                Spacer(Modifier.width(6.dp))
+            }
             QTag("我")
         }
         if (members.isEmpty()) {
@@ -1020,6 +1031,10 @@ private fun GroupManageSheet(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                if (contact.memberId?.let { it in aiMemberIds } == true) {
+                    QTag("AI")
+                    Spacer(Modifier.width(6.dp))
+                }
                 if (contact.id in departedIds) {
                     QTag("已离开", color = q.inkFaint)
                     Spacer(Modifier.width(6.dp))
@@ -1053,6 +1068,10 @@ private fun GroupManageSheet(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
+                    if (contact.memberId?.let { it in aiMemberIds } == true) {
+                        QTag("AI")
+                        Spacer(Modifier.width(6.dp))
+                    }
                     QIconButton(
                         QIcons.plus,
                         { vault.launch { vault.addGroupMembersSynced(group.id, listOf(contact.id)) } },
