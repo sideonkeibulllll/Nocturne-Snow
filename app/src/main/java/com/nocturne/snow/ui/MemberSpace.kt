@@ -418,7 +418,7 @@ fun MemberSpace(
                     creatingGroup = true
                     val trimmed = name.trim()
                     vault.launch {
-                        val id = runCatching { store.createGroup(trimmed, tint, contactIds) }.getOrNull()
+                        val id = runCatching { vault.createGroupSynced(trimmed, tint, contactIds) }.getOrNull()
                         withContext(Dispatchers.Main) {
                             creatingGroup = false
                             if (id != null && id > 0) {

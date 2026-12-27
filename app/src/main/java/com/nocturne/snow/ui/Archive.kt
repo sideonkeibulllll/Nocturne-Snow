@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nocturne.snow.data.ArchivedConversationRow
 import com.nocturne.snow.data.ArchivedGroupRow
+import com.nocturne.snow.data.Group
 import com.nocturne.snow.data.Member
 import com.nocturne.snow.data.MemberStore
 import com.nocturne.snow.data.Vault
@@ -152,7 +153,11 @@ fun ArchiveScreen(
                 text = "彻底删除",
                 onClick = {
                     actionsFor = null
-                    confirmDelete = target
+                    if (target is ArchiveEntry.GroupChat && target.isDefault) {
+                        toast("全员群包含所有成员，不能删除")
+                    } else {
+                        confirmDelete = target
+                    }
                 },
                 variant = BtnVariant.Outlined,
                 modifier = Modifier.fillMaxWidth(),
@@ -218,10 +223,10 @@ fun ArchiveScreen(
                     confirmText = "彻底删除",
                     onConfirm = {
                         vault.launch {
-                            val media = store.groupMediaOf(id)
-                            store.deleteGroup(id)
-                            store.deleteMedia(media)
-                            withContext(Dispatchers.Main) { toast("已彻底删除") }
+                            val ok = runCatching { vault.deleteGroupSynced(id) }.getOrDefault(false)
+                            withContext(Dispatchers.Main) {
+                                toast(if (ok) "已彻底删除" else "全员群包含所有成员，不能删除")
+                            }
                         }
                     },
                     onDismiss = { confirmDelete = null },
@@ -259,6 +264,7 @@ private sealed interface ArchiveEntry {
         override val preview: String get() = row.group.lastText
         override val archivedAt: Long get() = row.archivedAt
         override val lastAt: Long get() = row.group.lastAt
+        val isDefault: Boolean get() = row.group.isDefault || row.group.syncKey == Group.DEFAULT_SYNC_KEY
     }
 }
 

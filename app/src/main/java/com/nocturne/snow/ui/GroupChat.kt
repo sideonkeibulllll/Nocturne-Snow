@@ -241,9 +241,9 @@ fun GroupChatScreen(
     val speaker = if (speakerValid) speakerId else null
     val speakerState = rememberUpdatedState(speaker)
 
-    // 只读档案页进入时把群未读清零
-    LaunchedEffect(groupId, readOnly) {
-        if (readOnly) store.markGroupRead(groupId)
+    // 进入群聊（以及停留在群里收到新消息）时把未读清零；只读档案页同样清零
+    LaunchedEffect(groupId, readOnly, messages.size) {
+        store.markGroupRead(groupId)
     }
 
     DisposableEffect(groupId) {
@@ -438,7 +438,7 @@ fun GroupChatScreen(
                     itemsIndexed(reversed, key = { _, m -> m.id }) { index, message ->
                         val previous = reversed.getOrNull(index + 1)
                         val newDay = previous == null || !TimeText.sameDay(message.createdAt, previous.createdAt)
-                        val showHeader = !message.fromMe && (newDay || previous?.senderContactId != message.senderContactId)
+                        val showHeader = !message.fromMe && (newDay || previous?.senderKey() != message.senderKey())
                         Column {
                             if (newDay) DateChip(message.createdAt)
                             GroupBubble(
@@ -729,7 +729,6 @@ fun GroupChatScreen(
         if (g != null) {
             GroupManageSheet(
                 vault = vault,
-                store = store,
                 group = g,
                 members = members,
                 contacts = contacts,
@@ -766,11 +765,15 @@ fun GroupChatScreen(
             confirmText = "删除",
             onConfirm = {
                 vault.launch {
-                    val media = store.groupMediaOf(groupId)
-                    store.deleteGroup(groupId)
-                    store.deleteMedia(media)
+                    val ok = runCatching { vault.deleteGroupSynced(groupId) }.getOrDefault(false)
+                    withContext(Dispatchers.Main) {
+                        if (ok) {
+                            onBack()
+                        } else {
+                            toast("全员群包含所有成员，不能删除")
+                        }
+                    }
                 }
-                onBack()
             },
             onDismiss = { confirm = null },
         )
@@ -794,11 +797,13 @@ fun GroupChatScreen(
             confirmText = "彻底删除",
             onConfirm = {
                 scope.launch {
-                    val media = store.groupMediaOf(groupId)
-                    store.deleteGroup(groupId)
-                    store.deleteMedia(media)
-                    toast("已彻底删除")
-                    if (onDeleted != null) onDeleted() else onBack()
+                    val ok = runCatching { vault.deleteGroupSynced(groupId) }.getOrDefault(false)
+                    if (ok) {
+                        toast("已彻底删除")
+                        if (onDeleted != null) onDeleted() else onBack()
+                    } else {
+                        toast("全员群包含所有成员，不能删除")
+                    }
                 }
             },
             onDismiss = { confirm = null },
@@ -853,7 +858,6 @@ private fun SpeakerRow(
 @Composable
 private fun GroupManageSheet(
     vault: Vault,
-    store: MemberStore,
     group: Group,
     members: List<Contact>,
     contacts: List<Contact>,
@@ -866,6 +870,7 @@ private fun GroupManageSheet(
     var name by remember(group.id) { mutableStateOf(group.name) }
     val memberIds = remember(members) { members.map { it.id }.toSet() }
     val candidates = contacts.filter { it.id !in memberIds }
+    val isDefault = group.isDefault || group.syncKey == Group.DEFAULT_SYNC_KEY
 
     QSheet(
         onDismiss = onDismiss,
@@ -883,7 +888,7 @@ private fun GroupManageSheet(
                         toast("群名不能为空")
                     } else {
                         vault.launch {
-                            val ok = runCatching { store.updateGroup(group.copy(name = trimmed)) }.isSuccess
+                            val ok = runCatching { vault.updateGroupSynced(group.copy(name = trimmed)) }.getOrDefault(false)
                             withContext(Dispatchers.Main) {
                                 if (ok) toast("群名已改好") else toast("群名没有保存成功")
                             }
@@ -897,9 +902,15 @@ private fun GroupManageSheet(
         }
         Label("群头像色")
         SwatchRow(group.tint) { id ->
-            vault.launch { store.updateGroup(group.copy(tint = id)) }
+            vault.launch { runCatching { vault.updateGroupSynced(group.copy(tint = id)) } }
         }
         Label("群成员 · ${members.size} 人")
+        if (isDefault) {
+            InfoBanner(
+                "全员群包含所有成员，不能删除或手动移出成员",
+                Modifier.fillMaxWidth().padding(vertical = 6.dp),
+            )
+        }
         if (members.isEmpty()) {
             Text("群里暂时没有成员。", style = QType.small, color = q.inkFaint)
         }
@@ -918,17 +929,19 @@ private fun GroupManageSheet(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                QIconButton(
-                    QIcons.close,
-                    { vault.launch { store.removeGroupMember(group.id, contact.id) } },
-                    contentDescription = "把${contact.name}移出群聊",
-                    size = 36.dp,
-                    iconSize = 16.dp,
-                    tint = q.error,
-                )
+                if (!isDefault) {
+                    QIconButton(
+                        QIcons.close,
+                        { vault.launch { vault.removeGroupMemberSynced(group.id, contact.id) } },
+                        contentDescription = "把${contact.name}移出群聊",
+                        size = 36.dp,
+                        iconSize = 16.dp,
+                        tint = q.error,
+                    )
+                }
             }
         }
-        if (candidates.isNotEmpty()) {
+        if (!isDefault && candidates.isNotEmpty()) {
             Label("添加成员")
             candidates.forEach { contact ->
                 Row(
@@ -947,7 +960,7 @@ private fun GroupManageSheet(
                     )
                     QIconButton(
                         QIcons.plus,
-                        { vault.launch { store.addGroupMembers(group.id, listOf(contact.id)) } },
+                        { vault.launch { vault.addGroupMembersSynced(group.id, listOf(contact.id)) } },
                         contentDescription = "把${contact.name}拉进群聊",
                         size = 36.dp,
                         iconSize = 16.dp,
@@ -958,8 +971,10 @@ private fun GroupManageSheet(
         }
         Spacer(Modifier.height(20.dp))
         QButton("清空聊天记录", onClear, variant = BtnVariant.Tonal, modifier = Modifier.fillMaxWidth())
-        Spacer(Modifier.height(8.dp))
-        QButton("删除群聊", onDelete, variant = BtnVariant.Outlined, modifier = Modifier.fillMaxWidth())
+        if (!isDefault) {
+            Spacer(Modifier.height(8.dp))
+            QButton("删除群聊", onDelete, variant = BtnVariant.Outlined, modifier = Modifier.fillMaxWidth())
+        }
         Spacer(Modifier.height(16.dp))
     }
 }
@@ -967,6 +982,13 @@ private fun GroupManageSheet(
 /* ----------------------------------------------------------------------------
  * 群聊气泡
  * ------------------------------------------------------------------------- */
+
+/** 群消息发送人标识：连续消息据此判断是否省略头像与名字（外部联系人按快照区分）。 */
+private fun GroupMessage.senderKey(): String? = when {
+    fromMe -> null
+    senderContactId == GroupMessage.EXTERNAL_SENDER -> "ext:$senderName:$senderTint"
+    else -> "c:$senderContactId"
+}
 
 @Composable
 private fun GroupBubble(
@@ -984,8 +1006,9 @@ private fun GroupBubble(
 ) {
     val q = LocalQ.current
     val fromMe = message.fromMe
-    val name = sender?.name ?: "已离开的成员"
-    val tint = sender?.tint ?: "songyan"
+    // 发送人解析：联系人命中用当前资料；未命中（含跨成员镜像的外部联系人哨兵）用快照；否则「已离开的成员」
+    val name = sender?.name ?: message.senderName.ifBlank { "已离开的成员" }
+    val tint = sender?.tint ?: message.senderTint.ifBlank { "songyan" }
     val bubbleColor = if (fromMe) q.primary else q.surfaceLow
     val textColor = if (fromMe) q.onPrimary else q.ink
     val isSticker = message.kind == Message.KIND_STICKER

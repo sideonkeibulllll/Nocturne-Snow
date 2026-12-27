@@ -1,5 +1,6 @@
 package com.nocturne.snow.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Embedded
@@ -110,10 +111,10 @@ data class ConversationRow(
 )
 
 /* ----------------------------------------------------------------------------
- * 群聊：只属于当前成员自己的世界，不镜像、不跨成员共享
+ * 群聊：每个成员世界里各有一份，同住成员参与的群按 syncKey 在各世界间映射同步
  * ------------------------------------------------------------------------- */
 
-@Entity(tableName = "groups")
+@Entity(tableName = "groups", indices = [Index("syncKey")])
 data class Group(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val name: String,
@@ -125,7 +126,17 @@ data class Group(
     val lastText: String = "",
     val lastAt: Long = 0L,
     val createdAt: Long = 0L,
-)
+    /** 跨成员世界里映射同一个群的稳定标识；默认全员群固定为 [DEFAULT_SYNC_KEY]。 */
+    @ColumnInfo(defaultValue = "''") val syncKey: String = "",
+    /** 是否为默认全员群（每个成员世界有且仅有一个）。 */
+    @ColumnInfo(defaultValue = "0") val isDefault: Boolean = false,
+) {
+    companion object {
+        const val DEFAULT_SYNC_KEY = "all-members"
+        const val DEFAULT_NAME = "全员群"
+        const val DEFAULT_TINT = "qinglan"
+    }
+}
 
 @Entity(
     tableName = "group_members",
@@ -166,7 +177,7 @@ data class GroupMember(
 data class GroupMessage(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val groupId: Long,
-    /** null 表示是「我」发的；否则是群内某位联系人发的。 */
+    /** null 表示是「我」发的；否则是群内某位联系人发的；[EXTERNAL_SENDER] 表示镜像来的外部普通联系人。 */
     val senderContactId: Long?,
     /** TEXT / IMAGE / VOICE / STICKER */
     val kind: String,
@@ -175,8 +186,17 @@ data class GroupMessage(
     val durationMs: Int = 0,
     val createdAt: Long,
     val status: String = Message.STATUS_SENT,
+    /** 发送人名字快照：用于跨成员同步普通联系人或已离开联系人的显示。 */
+    @ColumnInfo(defaultValue = "''") val senderName: String = "",
+    /** 发送人头像色快照，与 [senderName] 配套。 */
+    @ColumnInfo(defaultValue = "''") val senderTint: String = "",
 ) {
     val fromMe: Boolean get() = senderContactId == null
+
+    companion object {
+        /** 镜像消息里外部普通联系人的哨兵发送人 id：当前世界通讯录里没有对应联系人。 */
+        const val EXTERNAL_SENDER = -1L
+    }
 }
 
 /** 群聊列表行：群资料 + 真实成员数。 */
@@ -519,6 +539,10 @@ interface ContactDao {
     @Query("SELECT * FROM contacts WHERE memberId = :memberId")
     suspend fun byMemberId(memberId: Long): Contact?
 
+    /** 通讯录里所有同住成员（memberId 非空），默认全员群的成员来源。 */
+    @Query("SELECT * FROM contacts WHERE memberId IS NOT NULL ORDER BY id")
+    suspend fun memberContacts(): List<Contact>
+
     @Insert
     suspend fun insert(contact: Contact): Long
 
@@ -682,6 +706,12 @@ interface GroupDao {
     @Query("SELECT * FROM groups WHERE id = :id")
     suspend fun byId(id: Long): Group?
 
+    @Query("SELECT * FROM groups WHERE syncKey = :syncKey LIMIT 1")
+    suspend fun bySyncKey(syncKey: String): Group?
+
+    @Query("SELECT EXISTS(SELECT 1 FROM archived_groups WHERE groupId = :groupId)")
+    suspend fun isArchived(groupId: Long): Boolean
+
     @Query("SELECT * FROM groups ORDER BY id")
     suspend fun all(): List<Group>
 
@@ -720,6 +750,9 @@ interface GroupDao {
     @Query("SELECT * FROM group_messages WHERE groupId = :groupId ORDER BY createdAt, id")
     fun observeMessages(groupId: Long): Flow<List<GroupMessage>>
 
+    @Query("SELECT * FROM group_messages WHERE groupId = :groupId ORDER BY createdAt, id")
+    suspend fun messagesOf(groupId: Long): List<GroupMessage>
+
     @Query("SELECT * FROM group_messages WHERE id = :id")
     suspend fun message(id: Long): GroupMessage?
 
@@ -729,7 +762,8 @@ interface GroupDao {
      */
     @Query(
         "SELECT gm.id AS id, gm.groupId AS groupId, g.name AS gName, g.tint AS gTint, " +
-            "gm.senderContactId AS senderContactId, ct.name AS senderName, gm.kind AS kind, gm.text AS text, " +
+            "gm.senderContactId AS senderContactId, COALESCE(ct.name, NULLIF(gm.senderName, '')) AS senderName, " +
+            "gm.kind AS kind, gm.text AS text, " +
             "gm.media AS media, gm.durationMs AS durationMs, gm.createdAt AS createdAt, gm.status AS status, " +
             "EXISTS(SELECT 1 FROM archived_groups a WHERE a.groupId = gm.groupId) AS archived " +
             "FROM group_messages gm JOIN groups g ON g.id = gm.groupId " +
@@ -885,7 +919,7 @@ interface MomentDao {
         Sticker::class,
         Moment::class, MomentLike::class, MomentComment::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = false,
 )
 abstract class MemberDatabase : RoomDatabase() {
@@ -1025,8 +1059,44 @@ abstract class MemberDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * 版本 6 → 7：群聊增加跨成员映射标识与默认全员群；群消息增加发送人快照。
+         * 只加列、加索引、补默认全员群，不动旧群与旧消息数据。
+         */
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `groups` ADD COLUMN `syncKey` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `groups` ADD COLUMN `isDefault` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `group_messages` ADD COLUMN `senderName` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `group_messages` ADD COLUMN `senderTint` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_groups_syncKey` ON `groups` (`syncKey`)")
+                // 旧群补一个随机 syncKey，供各成员世界映射同一个群
+                db.execSQL("UPDATE `groups` SET `syncKey` = lower(hex(randomblob(16))) WHERE `syncKey` = ''")
+                // 为这个成员世界建默认全员群（每个成员库一份）
+                db.execSQL(
+                    "INSERT INTO `groups` (`name`, `tint`, `pinned`, `unread`, `lastText`, `lastAt`, `createdAt`, `syncKey`, `isDefault`) " +
+                        "SELECT ?, ?, 0, 0, '', 0, ?, ?, 1 " +
+                        "WHERE NOT EXISTS (SELECT 1 FROM `groups` WHERE `syncKey` = ?)",
+                    arrayOf<Any>(
+                        Group.DEFAULT_NAME,
+                        Group.DEFAULT_TINT,
+                        System.currentTimeMillis(),
+                        Group.DEFAULT_SYNC_KEY,
+                        Group.DEFAULT_SYNC_KEY,
+                    ),
+                )
+                // 通讯录里所有同住成员（memberId 非空）都加入默认全员群；普通联系人不加入
+                db.execSQL(
+                    "INSERT OR IGNORE INTO `group_members` (`groupId`, `contactId`) " +
+                        "SELECT g.id, c.id FROM `groups` g, `contacts` c " +
+                        "WHERE g.syncKey = ? AND c.memberId IS NOT NULL",
+                    arrayOf<Any>(Group.DEFAULT_SYNC_KEY),
+                )
+            }
+        }
+
         val MIGRATIONS: Array<Migration> =
-            arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+            arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
     }
 }
 

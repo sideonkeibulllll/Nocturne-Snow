@@ -625,13 +625,65 @@ class MemberStore(
     fun observeGroupMessages(groupId: Long): Flow<List<GroupMessage>> = groups.observeMessages(groupId)
 
     suspend fun group(id: Long): Group? = groups.byId(id)
+    suspend fun groupBySyncKey(syncKey: String): Group? = groups.bySyncKey(syncKey)
+    suspend fun allGroups(): List<Group> = groups.all()
     suspend fun groupMessage(id: Long): GroupMessage? = groups.message(id)
+    suspend fun groupMessages(groupId: Long): List<GroupMessage> = groups.messagesOf(groupId)
     suspend fun groupMemberIds(groupId: Long): List<Long> = groups.memberIds(groupId)
 
-    suspend fun createGroup(name: String, tint: String, contactIds: List<Long>): Long {
+    /**
+     * 确保这位成员世界里有且仅有一个默认全员群（syncKey = all-members），
+     * 并让它的成员与通讯录里所有同住成员（memberId 非空）对齐；普通联系人不会加入。
+     */
+    suspend fun ensureDefaultGroup(): Group {
+        var result: Group? = null
+        db.withTransaction {
+            val existing = groups.bySyncKey(Group.DEFAULT_SYNC_KEY)
+            val group = if (existing == null) {
+                val id = groups.insert(
+                    Group(
+                        name = Group.DEFAULT_NAME,
+                        tint = Group.DEFAULT_TINT,
+                        createdAt = System.currentTimeMillis(),
+                        syncKey = Group.DEFAULT_SYNC_KEY,
+                        isDefault = true,
+                    ),
+                )
+                groups.byId(id)!!
+            } else if (!existing.isDefault) {
+                existing.copy(isDefault = true).also { groups.update(it) }
+            } else {
+                existing
+            }
+            val desired = contacts.memberContacts().map { it.id }.toSet()
+            val current = groups.memberIds(group.id).toSet()
+            val toAdd = desired - current
+            if (toAdd.isNotEmpty()) groups.insertMembers(toAdd.map { GroupMember(group.id, it) })
+            (current - desired).forEach { groups.removeMember(group.id, it) }
+            result = group
+        }
+        return result!!
+    }
+
+    suspend fun createGroup(
+        name: String,
+        tint: String,
+        contactIds: List<Long>,
+        syncKey: String = newGroupSyncKey(),
+        createdAt: Long = System.currentTimeMillis(),
+        isDefault: Boolean = false,
+    ): Long {
         var id = 0L
         db.withTransaction {
-            id = groups.insert(Group(name = name.trim(), tint = tint, createdAt = System.currentTimeMillis()))
+            id = groups.insert(
+                Group(
+                    name = name.trim(),
+                    tint = tint,
+                    createdAt = createdAt,
+                    syncKey = syncKey.ifBlank { newGroupSyncKey() },
+                    isDefault = isDefault,
+                ),
+            )
             val ids = contactIds.distinct()
             if (ids.isNotEmpty()) groups.insertMembers(ids.map { GroupMember(id, it) })
         }
@@ -697,6 +749,7 @@ class MemberStore(
             val kind = kindOf(content)
             val text = textOf(content)
             val duration = durationOf(content)
+            val sender = senderContactId?.let { contacts.byId(it) }
             insertedId = groups.insertMessage(
                 GroupMessage(
                     groupId = groupId,
@@ -707,6 +760,8 @@ class MemberStore(
                     durationMs = duration,
                     createdAt = createdAt,
                     status = status,
+                    senderName = sender?.name ?: "",
+                    senderTint = sender?.tint ?: "",
                 ),
             )
             val who = speakerLabel(senderContactId)
@@ -721,6 +776,7 @@ class MemberStore(
     suspend fun insertGroupPending(groupId: Long, senderContactId: Long?, kind: String, placeholder: String, createdAt: Long): Long {
         var id = 0L
         db.withTransaction {
+            val sender = senderContactId?.let { contacts.byId(it) }
             id = groups.insertMessage(
                 GroupMessage(
                     groupId = groupId,
@@ -729,12 +785,64 @@ class MemberStore(
                     text = placeholder,
                     createdAt = createdAt,
                     status = Message.STATUS_SENDING,
+                    senderName = sender?.name ?: "",
+                    senderTint = sender?.tint ?: "",
                 ),
             )
             val who = speakerLabel(senderContactId)
             groups.byId(groupId)?.let { groups.update(it.copy(lastText = "$who：…", lastAt = createdAt)) }
         }
         return id
+    }
+
+    /**
+     * 镜像写入：另一位成员世界里的群消息写进当前成员世界。
+     * 媒体文件已经由调用方放进本目录，这里只登记；未读按 [unread] 与归档状态累计。
+     */
+    suspend fun insertMirroredGroupMessage(
+        groupId: Long,
+        senderContactId: Long?,
+        senderName: String,
+        senderTint: String,
+        kind: String,
+        text: String,
+        mediaName: String?,
+        durationMs: Int,
+        createdAt: Long,
+        unread: Boolean,
+    ) {
+        db.withTransaction {
+            groups.insertMessage(
+                GroupMessage(
+                    groupId = groupId,
+                    senderContactId = senderContactId,
+                    kind = kind,
+                    text = text,
+                    media = mediaName,
+                    durationMs = durationMs,
+                    createdAt = createdAt,
+                    status = Message.STATUS_SENT,
+                    senderName = senderName,
+                    senderTint = senderTint,
+                ),
+            )
+            val who = when {
+                senderContactId == null -> "我"
+                senderName.isNotBlank() -> senderName
+                senderContactId == GroupMessage.EXTERNAL_SENDER -> "已离开的成员"
+                else -> contacts.byId(senderContactId)?.name ?: "已离开的成员"
+            }
+            val archived = groups.isArchived(groupId)
+            groups.byId(groupId)?.let {
+                groups.update(
+                    it.copy(
+                        lastText = "$who：${groupPreview(kind, text)}",
+                        lastAt = createdAt,
+                        unread = it.unread + if (unread && !archived) 1 else 0,
+                    ),
+                )
+            }
+        }
     }
 
     suspend fun finalizeGroup(messageId: Long, content: Content, createdAt: Long) {
@@ -982,6 +1090,9 @@ class MemberStore(
     }
 
     companion object {
+        /** 群聊跨成员映射标识：32 位小写十六进制随机串（与迁移里的 randomblob(16) 一致）。 */
+        fun newGroupSyncKey(): String = UUID.randomUUID().toString().replace("-", "")
+
         const val SEARCH_LIMIT = 200
         private val SEARCH_KINDS = setOf(
             Message.KIND_TEXT,

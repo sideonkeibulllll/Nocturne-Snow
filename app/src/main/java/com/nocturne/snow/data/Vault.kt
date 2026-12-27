@@ -2,6 +2,7 @@ package com.nocturne.snow.data
 
 import android.content.Context
 import android.net.Uri
+import android.util.Log
 import androidx.room.Room
 import com.nocturne.snow.media.ImageStore
 import kotlinx.coroutines.CoroutineScope
@@ -99,11 +100,20 @@ class Vault(context: Context) {
 
     private suspend fun activate(member: Member) {
         val store = open(member)
-        store.syncContacts(memberDao.all().filter { it.id != member.id })
         prefs.edit().putLong(KEY_ACTIVE, member.id).apply()
+        // 先登记醒着的成员，保证后续跨成员同步时缓存不会把当前世界淘汰掉
         _active.value = member
         _store.value = store
+        ensureWorldContacts(store)
+        store.ensureDefaultGroup()
+        // 升级前的旧群幂等补齐到各成员参与者世界（默认全员群不在这里逐个打开）
+        runCatching { backfillLegacyGroups(store) }.onFailure { Log.w(TAG, "backfill legacy groups failed", it) }
         _phase.value = Phase.Ready
+    }
+
+    /** 让某位成员世界的通讯录与 system.db 里的全部同住成员保持一致。 */
+    private suspend fun ensureWorldContacts(store: MemberStore) {
+        store.syncContacts(memberDao.all().filter { it.id != store.memberId })
     }
 
     /* ------------------------------------------------------------------ 引导 */
@@ -137,16 +147,23 @@ class Vault(context: Context) {
                 createdAt = System.currentTimeMillis(),
             ),
         )
-        // 新成员自动成为所有人的好友：直接写进每一位成员的通讯录
-        val created = memberDao.byId(id) ?: return false
-        memberDao.all().filter { it.id != id }.forEach { open(it).syncContacts(listOf(created)) }
+        if (id <= 0L) return false
+        // 新成员自动成为所有人的好友，并自动加入所有人的全员群；新成员自己的世界也初始化好联系人与全员群
+        syncAllWorldsDefaults()
         return true
     }
 
     suspend fun updateMember(member: Member) {
         if (member.name.isBlank()) return
         memberDao.update(member)
-        memberDao.all().filter { it.id != member.id }.forEach { open(it).syncContacts(listOf(member)) }
+        memberDao.all().forEach { m ->
+            if (m.id == member.id) return@forEach
+            runCatching {
+                val store = open(m)
+                store.syncContacts(listOf(member))
+                store.ensureDefaultGroup()
+            }.onFailure { Log.w(TAG, "update member ${member.id} in world ${m.id} failed", it) }
+        }
     }
 
     /** 只有不是当前醒着的成员才能被请走；TA 在其他人世界里的身影与对话一并清除。 */
@@ -155,17 +172,44 @@ class Vault(context: Context) {
         val others = memberDao.all().filter { it.id != id }
         if (others.isEmpty()) return false
         others.forEach { m ->
-            val store = open(m)
-            val contact = store.contactByMemberId(id) ?: return@forEach
-            val media = store.conversationByContact(contact.id)?.let { store.mediaOf(it.id) } ?: emptyList()
-            store.deleteContact(contact.id)
-            store.deleteMedia(media)
+            runCatching {
+                val store = open(m)
+                val contact = store.contactByMemberId(id) ?: return@runCatching
+                val media = store.conversationByContact(contact.id)?.let { store.mediaOf(it.id) } ?: emptyList()
+                // 删联系人时外键级联把 TA 从各群（含全员群）的 group_members 里移出
+                store.deleteContact(contact.id)
+                store.deleteMedia(media)
+                store.ensureDefaultGroup()
+            }.onFailure { Log.w(TAG, "remove member $id from world ${m.id} failed", it) }
         }
         synchronized(cache) { cache.remove(id)?.let { runCatching { it.close() } } }
         memberDao.delete(id)
         app.deleteDatabase(dbName(id))
         File(app.filesDir, "members/$id").deleteRecursively()
         return true
+    }
+
+    /**
+     * 让所有成员世界的全员群保持一致：每个世界都有全员群，成员 = 该世界通讯录里的全部同住成员，
+     * 名字与头像色沿用当前醒着成员世界里的全员群（可能已被改名/换色）。
+     */
+    private suspend fun syncAllWorldsDefaults() {
+        val all = memberDao.all()
+        if (all.isEmpty()) return
+        val canonicalMember = _active.value?.let { a -> all.firstOrNull { it.id == a.id } } ?: all.first()
+        val canonical = runCatching { open(canonicalMember).ensureDefaultGroup() }.getOrNull()
+        val name = canonical?.name ?: Group.DEFAULT_NAME
+        val tint = canonical?.tint ?: Group.DEFAULT_TINT
+        for (m in all) {
+            runCatching {
+                val store = open(m)
+                store.syncContacts(all.filter { it.id != m.id })
+                val g = store.ensureDefaultGroup()
+                if (g.name != name || g.tint != tint || !g.isDefault) {
+                    store.updateGroup(g.copy(name = name, tint = tint, isDefault = true))
+                }
+            }.onFailure { Log.w(TAG, "sync default group for world ${m.id} failed", it) }
+        }
     }
 
     /** 换身份：关掉旧的视野，打开新的。 */
@@ -180,8 +224,13 @@ class Vault(context: Context) {
     suspend fun openConversation(contactId: Long): Long =
         _store.value?.conversationWith(contactId) ?: -1L
 
-    /** 打开（不切换到）某位成员的世界，用于跨成员读取，例如未读统计与自检探针。 */
-    suspend fun storeFor(memberId: Long): MemberStore? = memberDao.byId(memberId)?.let { open(it) }
+    /** 打开（不切换到）某位成员的世界，用于跨成员读取，例如未读统计与自检探针；顺手保证全员群存在。 */
+    suspend fun storeFor(memberId: Long): MemberStore? {
+        val member = memberDao.byId(memberId) ?: return null
+        val store = open(member)
+        runCatching { store.ensureDefaultGroup() }.onFailure { Log.w(TAG, "ensure default group for $memberId failed", it) }
+        return store
+    }
 
     /* ------------------------------------------------------------------ 发送 */
 
@@ -244,14 +293,17 @@ class Vault(context: Context) {
         }
     }
 
-    /* ------------------------------------------------------------------ 群聊发送 */
+    /* ------------------------------------------------------------------ 群聊发送与跨成员镜像 */
 
-    /** 群聊只属于当前成员自己的世界，不镜像给其他成员。 */
+    /** 发送一条群消息：写入当前成员世界后，镜像到群内其他同住成员参与者的世界。 */
     suspend fun sendGroup(groupId: Long, speakAs: Long?, content: Content): Result<GroupMessage> =
         withContext(Dispatchers.IO) {
             val store = _store.value ?: return@withContext Result.failure(IllegalStateException("没有醒着的成员"))
             runCatching {
-                store.insertGroupMessage(groupId, speakAs, content, System.currentTimeMillis())
+                val message = store.insertGroupMessage(groupId, speakAs, content, System.currentTimeMillis())
+                runCatching { mirrorGroupMessage(store, groupId, message) }
+                    .onFailure { Log.w(TAG, "mirror group message failed", it) }
+                message
             }
         }
 
@@ -278,10 +330,400 @@ class Vault(context: Context) {
             val pending = store.groupMessage(messageId) ?: return false
             val file = ImageStore.import(app, Uri.parse(pending.text))
             store.finalizeGroup(messageId, Content.Image(file), System.currentTimeMillis())
+            val sent = store.groupMessage(messageId) ?: return false
+            runCatching { mirrorGroupMessage(store, pending.groupId, sent) }
+                .onFailure { Log.w(TAG, "mirror group image failed", it) }
             true
         } catch (e: Exception) {
             store.markGroupFailed(messageId)
             false
+        }
+    }
+
+    /* ------------------------------------------------------------------ 群聊跨成员同步 */
+
+    /**
+     * 建群：在当前成员世界创建群，并按 syncKey 镜像到所选同住成员参与者的世界；
+     * 普通联系人只存在于当前世界。返回当前世界里的新群 id，失败返回 -1。
+     */
+    suspend fun createGroupSynced(name: String, tint: String, contactIds: List<Long>): Long =
+        withContext(Dispatchers.IO) {
+            val store = _store.value ?: return@withContext -1L
+            val owner = _active.value ?: memberDao.byId(store.memberId) ?: return@withContext -1L
+            val cleanName = name.trim()
+            if (cleanName.isEmpty()) return@withContext -1L
+            val id = store.createGroup(
+                name = cleanName,
+                tint = tint,
+                contactIds = contactIds,
+                syncKey = MemberStore.newGroupSyncKey(),
+                createdAt = System.currentTimeMillis(),
+            )
+            val group = store.group(id) ?: return@withContext id
+            val participants = groupParticipants(store, group)
+            val allMembers = memberDao.all().associateBy { it.id }
+            for (mid in participants) {
+                if (mid == owner.id) continue
+                val target = allMembers[mid] ?: continue
+                runCatching {
+                    val targetStore = open(target)
+                    ensureWorldContacts(targetStore)
+                    ensureMirrorGroup(targetStore, target, store, group, participants)
+                }.onFailure { Log.w(TAG, "mirror new group to member ${target.id} failed", it) }
+            }
+            id
+        }
+
+    /**
+     * 拉人进群：普通联系人只加当前世界；同住成员 C 还会在自己的世界建好（或补好）镜像群，
+     * 并出现在所有其他成员参与者的镜像群里。默认全员群不能手动加人。
+     */
+    suspend fun addGroupMembersSynced(groupId: Long, contactIds: List<Long>): Boolean =
+        withContext(Dispatchers.IO) {
+            val store = _store.value ?: return@withContext false
+            val owner = _active.value ?: memberDao.byId(store.memberId) ?: return@withContext false
+            val group = store.group(groupId) ?: return@withContext false
+            if (group.isDefault || group.syncKey == Group.DEFAULT_SYNC_KEY) return@withContext false
+            val ids = contactIds.distinct()
+            val added = ids.mapNotNull { store.contact(it) }
+            store.addGroupMembers(groupId, ids)
+            val updated = store.group(groupId) ?: group
+            val participants = groupParticipants(store, updated)
+            val addedMemberIds = added.mapNotNull { it.memberId }.filter { it != owner.id }
+            if (addedMemberIds.isEmpty()) return@withContext true
+            val allMembers = memberDao.all().associateBy { it.id }
+            for (mid in participants) {
+                if (mid == owner.id) continue
+                val target = allMembers[mid] ?: continue
+                runCatching {
+                    val targetStore = open(target)
+                    ensureWorldContacts(targetStore)
+                    ensureMirrorGroup(targetStore, target, store, updated, participants)
+                }.onFailure { Log.w(TAG, "sync group ${updated.id} add to member ${target.id} failed", it) }
+            }
+            true
+        }
+
+    /**
+     * 移出群成员：普通联系人只移当前世界；同住成员 C 在自己的世界删掉镜像群（含媒体），
+     * 其他成员参与者的镜像群把 C 的联系人移出。默认全员群不能手动移人。
+     */
+    suspend fun removeGroupMemberSynced(groupId: Long, contactId: Long): Boolean =
+        withContext(Dispatchers.IO) {
+            val store = _store.value ?: return@withContext false
+            val owner = _active.value ?: memberDao.byId(store.memberId) ?: return@withContext false
+            val group = store.group(groupId) ?: return@withContext false
+            if (group.isDefault || group.syncKey == Group.DEFAULT_SYNC_KEY) return@withContext false
+            val contact = store.contact(contactId)
+            val participantsBefore = groupParticipants(store, group)
+            store.removeGroupMember(groupId, contactId)
+            val removedMemberId = contact?.memberId
+            if (removedMemberId == null || removedMemberId == owner.id) return@withContext true
+            val allMembers = memberDao.all().associateBy { it.id }
+            // C 自己的世界：这个群对 TA 不再存在，连同镜像群媒体一并删除
+            allMembers[removedMemberId]?.let { c ->
+                runCatching {
+                    val cStore = open(c)
+                    val mirror = cStore.groupBySyncKey(group.syncKey)
+                    if (mirror != null) {
+                        val media = cStore.groupMediaOf(mirror.id)
+                        cStore.deleteGroup(mirror.id)
+                        cStore.deleteMedia(media)
+                    }
+                }.onFailure { Log.w(TAG, "delete mirror group in member ${c.id} failed", it) }
+            }
+            // 其他成员参与者：把 C 的联系人从镜像群移出
+            for (mid in participantsBefore) {
+                if (mid == owner.id || mid == removedMemberId) continue
+                val t = allMembers[mid] ?: continue
+                runCatching {
+                    val tStore = open(t)
+                    val mirror = tStore.groupBySyncKey(group.syncKey) ?: return@runCatching
+                    val cContact = tStore.contactByMemberId(removedMemberId) ?: return@runCatching
+                    tStore.removeGroupMember(mirror.id, cContact.id)
+                }.onFailure { Log.w(TAG, "remove member $removedMemberId from world ${t.id} group failed", it) }
+            }
+            true
+        }
+
+    /**
+     * 改群名 / 换群色：同步到所有成员参与者世界里同 syncKey 的群；
+     * 默认全员群同步到所有成员世界。置顶、未读、归档状态各世界保持独立。
+     */
+    suspend fun updateGroupSynced(group: Group): Boolean =
+        withContext(Dispatchers.IO) {
+            val store = _store.value ?: return@withContext false
+            val owner = _active.value ?: memberDao.byId(store.memberId) ?: return@withContext false
+            val current = store.group(group.id) ?: return@withContext false
+            val cleanName = group.name.trim().ifEmpty { current.name }
+            store.updateGroup(current.copy(name = cleanName, tint = group.tint))
+            val updated = store.group(group.id) ?: return@withContext false
+            val allMembers = memberDao.all()
+            if (current.isDefault || current.syncKey == Group.DEFAULT_SYNC_KEY) {
+                for (m in allMembers) {
+                    if (m.id == owner.id) continue
+                    runCatching {
+                        val s = open(m)
+                        ensureWorldContacts(s)
+                        val g = s.ensureDefaultGroup()
+                        if (g.name != updated.name || g.tint != updated.tint || !g.isDefault) {
+                            s.updateGroup(g.copy(name = updated.name, tint = updated.tint, isDefault = true))
+                        }
+                    }.onFailure { Log.w(TAG, "sync default group identity to ${m.id} failed", it) }
+                }
+            } else {
+                val participants = groupParticipants(store, updated)
+                val byId = allMembers.associateBy { it.id }
+                for (mid in participants) {
+                    if (mid == owner.id) continue
+                    val t = byId[mid] ?: continue
+                    runCatching {
+                        val tStore = open(t)
+                        ensureWorldContacts(tStore)
+                        val mirrorId = ensureMirrorGroup(tStore, t, store, updated, participants)
+                        val mirror = tStore.group(mirrorId) ?: return@runCatching
+                        if (mirror.name != updated.name || mirror.tint != updated.tint) {
+                            tStore.updateGroup(mirror.copy(name = updated.name, tint = updated.tint))
+                        }
+                    }.onFailure { Log.w(TAG, "sync group ${updated.id} update to ${t.id} failed", it) }
+                }
+            }
+            true
+        }
+
+    /**
+     * 删除群聊：删除当前世界的群与媒体，并删除所有同住成员参与者世界里同 syncKey 的镜像群与媒体。
+     * 默认全员群不能删除。返回 false 表示被保护或群不存在。
+     */
+    suspend fun deleteGroupSynced(groupId: Long): Boolean =
+        withContext(Dispatchers.IO) {
+            val store = _store.value ?: return@withContext false
+            val owner = _active.value ?: memberDao.byId(store.memberId) ?: return@withContext false
+            val group = store.group(groupId) ?: return@withContext false
+            if (group.isDefault || group.syncKey == Group.DEFAULT_SYNC_KEY) return@withContext false
+            val participants = groupParticipants(store, group)
+            val media = store.groupMediaOf(groupId)
+            store.deleteGroup(groupId)
+            store.deleteMedia(media)
+            val allMembers = memberDao.all().associateBy { it.id }
+            for (mid in participants) {
+                if (mid == owner.id) continue
+                val t = allMembers[mid] ?: continue
+                runCatching {
+                    val tStore = open(t)
+                    val mirror = tStore.groupBySyncKey(group.syncKey) ?: return@runCatching
+                    val mirrorMedia = tStore.groupMediaOf(mirror.id)
+                    tStore.deleteGroup(mirror.id)
+                    tStore.deleteMedia(mirrorMedia)
+                }.onFailure { Log.w(TAG, "delete mirror group in world ${t.id} failed", it) }
+            }
+            true
+        }
+
+    /** 群参与者 = 当前世界成员本人 + 群内对应同住成员（contacts.memberId 非空）的联系人；默认全员群恒为全部成员。 */
+    private suspend fun groupParticipants(store: MemberStore, group: Group): Set<Long> {
+        val ids = store.groupMemberIds(group.id).mapNotNull { store.contact(it)?.memberId }.toMutableSet()
+        ids += store.memberId
+        if (group.isDefault || group.syncKey == Group.DEFAULT_SYNC_KEY) {
+            ids += memberDao.all().map { it.id }
+        }
+        return ids
+    }
+
+    /** 发送人身份：同住成员（memberId 非空）或普通联系人（只带名字与头像色快照）。 */
+    private data class GroupSender(
+        val memberId: Long?,
+        val name: String,
+        val tint: String,
+    )
+
+    private suspend fun resolveGroupSender(sourceStore: MemberStore, sourceOwner: Member, message: GroupMessage): GroupSender {
+        val contactId = message.senderContactId
+        if (contactId == null) return GroupSender(sourceOwner.id, sourceOwner.name, sourceOwner.tint)
+        if (contactId == GroupMessage.EXTERNAL_SENDER) {
+            return GroupSender(
+                memberId = null,
+                name = message.senderName.ifBlank { "已离开的成员" },
+                tint = message.senderTint.ifBlank { "songyan" },
+            )
+        }
+        val contact = sourceStore.contact(contactId)
+        val memberId = contact?.memberId
+        if (contact != null && memberId != null && memberDao.byId(memberId) != null) {
+            return GroupSender(memberId, contact.name, contact.tint)
+        }
+        return GroupSender(
+            memberId = null,
+            name = message.senderName.ifBlank { contact?.name ?: "已离开的成员" },
+            tint = message.senderTint.ifBlank { contact?.tint ?: "songyan" },
+        )
+    }
+
+    /**
+     * 在目标成员世界里按 syncKey 找到（没有则创建）镜像群，并补齐参与者里的同住成员联系人（不含目标成员自己）。
+     * 新建镜像群且 [backfill] 为 true 时，把源群已有消息按顺序镜像过去（跳过 [skipSourceMessageId]）。
+     */
+    private suspend fun ensureMirrorGroup(
+        targetStore: MemberStore,
+        target: Member,
+        sourceStore: MemberStore,
+        sourceGroup: Group,
+        participantMemberIds: Set<Long>,
+        backfill: Boolean = true,
+        skipSourceMessageId: Long? = null,
+    ): Long {
+        val existing = targetStore.groupBySyncKey(sourceGroup.syncKey)
+        val groupId: Long
+        val created: Boolean
+        if (existing == null) {
+            groupId = targetStore.createGroup(
+                name = sourceGroup.name,
+                tint = sourceGroup.tint,
+                contactIds = emptyList(),
+                syncKey = sourceGroup.syncKey,
+                createdAt = sourceGroup.createdAt,
+                isDefault = sourceGroup.isDefault,
+            )
+            created = true
+        } else {
+            groupId = existing.id
+            created = false
+        }
+        val contactIds = mutableListOf<Long>()
+        for (mid in participantMemberIds) {
+            if (mid == target.id) continue
+            val m = memberDao.byId(mid) ?: continue
+            contactIds += targetStore.ensureContact(m).id
+        }
+        if (contactIds.isNotEmpty()) targetStore.addGroupMembers(groupId, contactIds)
+        if (created && backfill && sourceGroup.syncKey.isNotEmpty()) {
+            val sourceOwner = memberDao.byId(sourceStore.memberId)
+            if (sourceOwner != null) {
+                sourceStore.groupMessages(sourceGroup.id)
+                    .filter { it.status == Message.STATUS_SENT && it.id != skipSourceMessageId }
+                    .forEach { m ->
+                        runCatching {
+                            val sender = resolveGroupSender(sourceStore, sourceOwner, m)
+                            mirrorOneMessageTo(targetStore, target, sourceStore, groupId, m, sender)
+                        }.onFailure { Log.w(TAG, "backfill group message ${m.id} failed", it) }
+                    }
+            }
+        }
+        return groupId
+    }
+
+    /**
+     * 把当前世界的一条群消息镜像到群内其他同住成员参与者的世界。
+     * 单个目标失败只记日志，不影响源世界的发送结果。
+     */
+    private suspend fun mirrorGroupMessage(sourceStore: MemberStore, groupId: Long, message: GroupMessage) {
+        val sourceOwner = memberDao.byId(sourceStore.memberId) ?: return
+        val group = sourceStore.group(groupId) ?: return
+        if (group.syncKey.isEmpty()) return
+        val sender = resolveGroupSender(sourceStore, sourceOwner, message)
+        val participants = groupParticipants(sourceStore, group)
+        val allMembers = memberDao.all().associateBy { it.id }
+        for (mid in participants) {
+            if (mid == sourceOwner.id) continue
+            val target = allMembers[mid] ?: continue
+            runCatching {
+                val targetStore = open(target)
+                ensureWorldContacts(targetStore)
+                val targetGroupId = ensureMirrorGroup(
+                    targetStore = targetStore,
+                    target = target,
+                    sourceStore = sourceStore,
+                    sourceGroup = group,
+                    participantMemberIds = participants,
+                    backfill = true,
+                    skipSourceMessageId = message.id,
+                )
+                mirrorOneMessageTo(targetStore, target, sourceStore, targetGroupId, message, sender)
+            }.onFailure { Log.w(TAG, "mirror group message to member ${target.id} failed", it) }
+        }
+    }
+
+    /** 把一条群消息写进目标成员世界的镜像群：映射发送人、复制媒体、按规则累计未读与预览。 */
+    private suspend fun mirrorOneMessageTo(
+        targetStore: MemberStore,
+        target: Member,
+        sourceStore: MemberStore,
+        targetGroupId: Long,
+        message: GroupMessage,
+        sender: GroupSender,
+    ) {
+        val senderContactId: Long?
+        val senderName: String
+        val senderTint: String
+        val unread: Boolean
+        if (sender.memberId != null) {
+            if (sender.memberId == target.id) {
+                // 发送人就是目标世界的主人：在 TA 自己这边显示为「我」发的，不计未读
+                senderContactId = null
+                senderName = ""
+                senderTint = ""
+                unread = false
+            } else {
+                val m = memberDao.byId(sender.memberId) ?: return
+                val contact = targetStore.ensureContact(m)
+                senderContactId = contact.id
+                senderName = sender.name
+                senderTint = sender.tint
+                unread = true
+            }
+        } else {
+            // 普通联系人只存在于源世界：目标世界用哨兵 id + 快照名字/头像色展示
+            senderContactId = GroupMessage.EXTERNAL_SENDER
+            senderName = sender.name
+            senderTint = sender.tint
+            unread = true
+        }
+        var mediaName: String? = null
+        val media = message.media
+        if (media != null) {
+            val sourceFile = sourceStore.mediaFile(media)
+            mediaName = if (sourceFile.exists()) {
+                runCatching { targetStore.copyMediaIn(sourceFile, media) }.getOrElse { media }
+            } else {
+                media
+            }
+        }
+        targetStore.insertMirroredGroupMessage(
+            groupId = targetGroupId,
+            senderContactId = senderContactId,
+            senderName = senderName,
+            senderTint = senderTint,
+            kind = message.kind,
+            text = message.text,
+            mediaName = mediaName,
+            durationMs = message.durationMs,
+            createdAt = message.createdAt,
+            unread = unread,
+        )
+    }
+
+    /**
+     * 升级前建的旧群（带同住成员参与者）幂等补齐到各参与者世界：
+     * 目标世界没有同 syncKey 的群就创建并回填历史消息；已有则只补齐参与者联系人。
+     * 默认全员群由迁移与 ensureDefaultGroup 保证，不在这里逐个打开其他世界。
+     */
+    private suspend fun backfillLegacyGroups(store: MemberStore) {
+        val owner = memberDao.byId(store.memberId) ?: return
+        val groups = store.allGroups()
+        if (groups.isEmpty()) return
+        val allMembers = memberDao.all().associateBy { it.id }
+        for (group in groups) {
+            if (group.syncKey.isEmpty() || group.isDefault || group.syncKey == Group.DEFAULT_SYNC_KEY) continue
+            val participants = groupParticipants(store, group)
+            for (mid in participants) {
+                if (mid == owner.id) continue
+                val target = allMembers[mid] ?: continue
+                runCatching {
+                    val targetStore = open(target)
+                    ensureWorldContacts(targetStore)
+                    ensureMirrorGroup(targetStore, target, store, group, participants)
+                }.onFailure { Log.w(TAG, "backfill legacy group ${group.id} to member ${target.id} failed", it) }
+            }
         }
     }
 
@@ -355,6 +797,7 @@ class Vault(context: Context) {
     }
 
     companion object {
+        private const val TAG = "Vault"
         const val DEFAULT_NAME = "长夜听雪"
         private const val KEY_ONBOARDED = "onboarded"
         private const val KEY_NAME = "space_name"

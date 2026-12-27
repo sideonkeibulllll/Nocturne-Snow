@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nocturne.snow.data.Contact
 import com.nocturne.snow.data.ConversationRow
+import com.nocturne.snow.data.Group
 import com.nocturne.snow.data.GroupRow
 import com.nocturne.snow.data.Member
 import com.nocturne.snow.data.MemberStore
@@ -52,7 +53,9 @@ import com.nocturne.snow.data.Vault
 import com.nocturne.snow.theme.LocalQ
 import com.nocturne.snow.theme.QIcons
 import com.nocturne.snow.theme.QType
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /* ----------------------------------------------------------------------------
  * 会话
@@ -73,6 +76,7 @@ fun ConversationsTab(
     onNewGroup: () -> Unit,
 ) {
     val q = LocalQ.current
+    val toast = LocalToast.current
     val systemName by vault.systemName.collectAsStateWithLifecycle()
     // 活跃列表：已封存的会话与群聊不在这里出现
     val rows by store.observeActiveConversations().collectAsStateWithLifecycle(initialValue = emptyList())
@@ -195,7 +199,11 @@ fun ConversationsTab(
                 text = if (target is ChatEntry.GroupChat) "删除这个群聊" else "删除这段对话",
                 onClick = {
                     actionsFor = null
-                    confirmDelete = target
+                    if (target is ChatEntry.GroupChat && target.isDefault) {
+                        toast("全员群包含所有成员，不能删除")
+                    } else {
+                        confirmDelete = target
+                    }
                 },
                 variant = BtnVariant.Outlined,
                 modifier = Modifier.fillMaxWidth(),
@@ -260,9 +268,9 @@ fun ConversationsTab(
                     confirmText = "删除",
                     onConfirm = {
                         vault.launch {
-                            val media = store.groupMediaOf(id)
-                            store.deleteGroup(id)
-                            store.deleteMedia(media)
+                            if (!vault.deleteGroupSynced(id)) {
+                                withContext(Dispatchers.Main) { toast("全员群包含所有成员，不能删除") }
+                            }
                         }
                     },
                     onDismiss = { confirmDelete = null },
@@ -300,6 +308,7 @@ private sealed interface ChatEntry {
         override val tint: String get() = row.group.tint
         override val preview: String get() = row.group.lastText
         override val unread: Int get() = row.group.unread
+        val isDefault: Boolean get() = row.group.isDefault || row.group.syncKey == Group.DEFAULT_SYNC_KEY
     }
 }
 
@@ -340,12 +349,14 @@ private fun ConversationItem(entry: ChatEntry, onClick: () -> Unit, onLongPress:
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                Text(
-                    TimeText.listLabel(entry.lastAt, now),
-                    style = QType.monoSmall,
-                    color = q.inkFaint,
-                    modifier = Modifier.padding(start = 8.dp),
-                )
+                if (entry.lastAt > 0L) {
+                    Text(
+                        TimeText.listLabel(entry.lastAt, now),
+                        style = QType.monoSmall,
+                        color = q.inkFaint,
+                        modifier = Modifier.padding(start = 8.dp),
+                    )
+                }
             }
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
                 Text(
