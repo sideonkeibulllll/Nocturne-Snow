@@ -1,13 +1,65 @@
 package com.nocturne.snow.data
 
 import androidx.room.withTransaction
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
 import java.util.UUID
+
+/** 把用户输入转成 LIKE 模式：转义 `%`、`_`、`\`，配合 `ESCAPE '\'` 使用。 */
+internal fun likePattern(query: String): String {
+    val escaped = buildString {
+        query.forEach { ch ->
+            when (ch) {
+                '\\', '%', '_' -> {
+                    append('\\')
+                    append(ch)
+                }
+                else -> append(ch)
+            }
+        }
+    }
+    return "%$escaped%"
+}
+
+/** 一条消息搜索结果：私聊或群聊，带跳转目标、所属联系人/群与是否已封存。 */
+data class SearchMessage(
+    val id: Long,
+    val isGroup: Boolean,
+    /** 私聊是会话 id，群聊是群 id。 */
+    val targetId: Long,
+    val peerName: String,
+    val peerTint: String,
+    val peerIsMember: Boolean = false,
+    val senderContactId: Long? = null,
+    val senderName: String? = null,
+    val kind: String,
+    val text: String = "",
+    val durationMs: Int = 0,
+    val createdAt: Long,
+    val archived: Boolean = false,
+) {
+    /** 结果里展示与匹配的片段：文字原文，图片/语音/表情按会话预览文案。 */
+    val previewText: String
+        get() = when (kind) {
+            Message.KIND_IMAGE -> "[图片]"
+            Message.KIND_VOICE -> "[语音] ${(durationMs + 999) / 1000}″"
+            Message.KIND_STICKER -> "[表情]"
+            else -> text
+        }
+}
+
+/** 一次搜索的结果：联系人 + 消息（按时间倒序，最多 200 条）。 */
+data class SearchResult(
+    val contacts: List<Contact> = emptyList(),
+    val messages: List<SearchMessage> = emptyList(),
+    val truncated: Boolean = false,
+)
 
 /**
  * 一位成员「眼里的世界」：独立数据库 + 独立媒体目录。
@@ -126,6 +178,9 @@ class MemberStore(
     suspend fun unarchiveConversation(conversationId: Long) {
         db.withTransaction { conversations.unarchive(conversationId) }
     }
+
+    /** 这段会话是否已封存（搜索结果跳转时据此保持只读档案语义）。 */
+    suspend fun isConversationArchived(conversationId: Long): Boolean = conversations.isArchived(conversationId)
 
     suspend fun updateContact(contact: Contact) = contacts.update(contact)
 
@@ -733,8 +788,85 @@ class MemberStore(
         return relative
     }
 
+    /* ------------------------------------------------------------------ 消息搜索 */
+
+    /**
+     * 只搜当前成员自己的库：联系人（名字/简介）+ 私聊与群聊消息（原文或预览串，群名也纳入）。
+     * 关键词为空且不限类型时不查消息，只列出全部联系人；选具体类型时列出该类型的消息。
+     * 查询在 IO 线程执行，结果按时间倒序，最多 [limit] 条。
+     */
+    suspend fun search(rawQuery: String, kind: String? = null, limit: Int = SEARCH_LIMIT): SearchResult =
+        withContext(Dispatchers.IO) {
+            val query = rawQuery.trim()
+            val kindFilter = kind?.takeIf { it in SEARCH_KINDS }
+            val pattern = if (query.isEmpty()) null else likePattern(query)
+            // 关键词为空且选了具体类型时只列该类型的消息，不再把全部联系人堆在上面
+            val foundContacts = when {
+                pattern != null -> contacts.search(pattern, limit)
+                kindFilter == null -> contacts.list(limit)
+                else -> emptyList()
+            }
+            val merged = if (pattern == null && kindFilter == null) {
+                emptyList()
+            } else {
+                val privateRows = messages.search(pattern, kindFilter, limit + 1)
+                val groupRows = groups.searchMessages(pattern, kindFilter, limit + 1)
+                (privateRows.map { row ->
+                    SearchMessage(
+                        id = row.id,
+                        isGroup = false,
+                        targetId = row.conversationId,
+                        peerName = row.cName,
+                        peerTint = row.cTint,
+                        peerIsMember = row.cMemberId != null,
+                        senderContactId = row.senderContactId,
+                        kind = row.kind,
+                        text = row.text,
+                        durationMs = row.durationMs,
+                        createdAt = row.createdAt,
+                        archived = row.archived,
+                    )
+                } + groupRows.map { row ->
+                    SearchMessage(
+                        id = row.id,
+                        isGroup = true,
+                        targetId = row.groupId,
+                        peerName = row.gName,
+                        peerTint = row.gTint,
+                        senderContactId = row.senderContactId,
+                        senderName = row.senderName,
+                        kind = row.kind,
+                        text = row.text,
+                        durationMs = row.durationMs,
+                        createdAt = row.createdAt,
+                        archived = row.archived,
+                    )
+                }).sortedWith(
+                    compareByDescending<SearchMessage> { it.createdAt }
+                        .thenByDescending { it.isGroup }
+                        .thenByDescending { it.id },
+                )
+            }
+            val truncated = merged.size > limit
+            SearchResult(
+                contacts = foundContacts,
+                messages = if (truncated) merged.take(limit) else merged,
+                truncated = truncated,
+            )
+        }
+
     @Throws(IOException::class)
     override fun close() {
         db.close()
+    }
+
+    companion object {
+        const val SEARCH_LIMIT = 200
+        private val SEARCH_KINDS = setOf(
+            Message.KIND_TEXT,
+            Message.KIND_IMAGE,
+            Message.KIND_VOICE,
+            Message.KIND_STICKER,
+        )
     }
 }

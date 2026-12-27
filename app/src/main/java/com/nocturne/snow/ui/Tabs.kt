@@ -67,6 +67,7 @@ fun ConversationsTab(
     onOpenChat: (Long) -> Unit,
     onOpenGroup: (Long) -> Unit,
     onOpenArchive: () -> Unit,
+    onOpenSearch: () -> Unit,
     onGoContacts: () -> Unit,
     onNewMember: () -> Unit,
     onNewGroup: () -> Unit,
@@ -86,20 +87,20 @@ fun ConversationsTab(
 
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
         Row(
-            Modifier.fillMaxWidth().height(64.dp).padding(start = 20.dp, end = 12.dp),
+            Modifier.fillMaxWidth().height(64.dp).padding(start = 16.dp, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             // 顶栏上的身份胶囊：点开的是身份面板，不是直接切换（限宽，给右侧的图标按钮留位置）
             Row(
                 Modifier
-                    .widthIn(max = 132.dp)
+                    .widthIn(max = 112.dp)
                     .clip(CircleShape)
                     .background(q.surface)
                     .border(1.dp, q.lineSoft, CircleShape)
                     .clickable(onClick = onOpenPanel)
-                    .padding(start = 6.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+                    .padding(start = 6.dp, end = 10.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Avatar(member.name, member.tint, 24.dp)
                 Text(
@@ -113,10 +114,12 @@ fun ConversationsTab(
                 Icon(QIcons.chevronDown, contentDescription = "打开身份面板", tint = q.inkFaint, modifier = Modifier.size(16.dp))
             }
             Spacer(Modifier.weight(1f))
+            QIconButton(QIcons.search, onOpenSearch, contentDescription = "搜索", filled = true, size = 40.dp, iconSize = 18.dp)
+            Spacer(Modifier.width(4.dp))
             QIconButton(QIcons.archive, onOpenArchive, contentDescription = "封存档案", filled = true, size = 40.dp, iconSize = 18.dp)
-            Spacer(Modifier.width(6.dp))
+            Spacer(Modifier.width(4.dp))
             QIconButton(QIcons.group, onNewGroup, contentDescription = "新建群聊", filled = true, size = 40.dp, iconSize = 18.dp)
-            Spacer(Modifier.width(6.dp))
+            Spacer(Modifier.width(4.dp))
             QButton("新成员", onNewMember, variant = BtnVariant.Tonal, size = BtnSize.Sm, icon = QIcons.plus)
         }
         Text(

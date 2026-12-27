@@ -74,6 +74,11 @@ fun MemberSpace(
     var groupReadOnly by rememberSaveable { mutableStateOf(false) }
     // 封存档案页（全屏，从会话页顶栏滑入）
     var archiveOpen by rememberSaveable { mutableStateOf(false) }
+    // 搜索页（全屏，从会话页顶栏滑入）
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
+    // 从搜索结果跳进聊天页时要定位并短暂高亮的消息 id；聊天页消费后清空，避免重复高亮
+    var pendingChatHighlight by remember { mutableStateOf<Long?>(null) }
+    var pendingGroupHighlight by remember { mutableStateOf<Long?>(null) }
     var selfProfile by rememberSaveable { mutableStateOf(false) }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
     var contactProfileId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -128,14 +133,17 @@ fun MemberSpace(
                         store = store,
                         onOpenPanel = { requestPanel() },
                         onOpenChat = {
+                            pendingChatHighlight = null
                             chatReadOnly = false
                             chatId = it
                         },
                         onOpenGroup = {
+                            pendingGroupHighlight = null
                             groupReadOnly = false
                             groupChatId = it
                         },
                         onOpenArchive = { archiveOpen = true },
+                        onOpenSearch = { searchOpen = true },
                         onGoContacts = { tab = 1 },
                         onNewMember = { editor = EditorRequest.NewMember },
                         onNewGroup = { groupCreating = true },
@@ -145,6 +153,7 @@ fun MemberSpace(
                         store = store,
                         vault = vault,
                         onOpenChat = {
+                            pendingChatHighlight = null
                             chatReadOnly = false
                             chatId = it
                         },
@@ -181,12 +190,57 @@ fun MemberSpace(
             store = store,
             onBack = { archiveOpen = false },
             onOpenChat = {
+                pendingChatHighlight = null
                 chatReadOnly = true
                 chatId = it
             },
             onOpenGroup = {
+                pendingGroupHighlight = null
                 groupReadOnly = true
                 groupChatId = it
+            },
+        )
+    }
+
+    // 搜索页：从会话页顶栏滑入，盖住标签页；点击结果后收起并打开对应会话
+    AnimatedVisibility(
+        visible = searchOpen,
+        enter = slideInHorizontally(tween(380, easing = QEase.emphasized)) { it } + fadeIn(tween(200)),
+        exit = slideOutHorizontally(tween(220, easing = QEase.accel)) { it } + fadeOut(tween(160)),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        SearchScreen(
+            member = member,
+            store = store,
+            onBack = { searchOpen = false },
+            onOpenContact = { contact ->
+                searchOpen = false
+                pendingChatHighlight = null
+                vault.launch {
+                    val id = runCatching { store.conversationWith(contact.id) }.getOrNull()
+                    // 与这位联系人的会话若已封存，仍以只读档案形态打开
+                    val archived = id?.let { runCatching { store.isConversationArchived(it) }.getOrDefault(false) } ?: false
+                    withContext(Dispatchers.Main) {
+                        if (id != null && id > 0) {
+                            chatReadOnly = archived
+                            chatId = id
+                        } else {
+                            toast("没能打开与「${contact.name}」的对话")
+                        }
+                    }
+                }
+            },
+            onOpenMessage = { message ->
+                searchOpen = false
+                if (message.isGroup) {
+                    pendingGroupHighlight = message.id
+                    groupReadOnly = message.archived
+                    groupChatId = message.targetId
+                } else {
+                    pendingChatHighlight = message.id
+                    chatReadOnly = message.archived
+                    chatId = message.targetId
+                }
             },
         )
     }
@@ -205,7 +259,10 @@ fun MemberSpace(
                 me = member,
                 store = store,
                 conversationId = id,
-                onBack = { chatId = null },
+                onBack = {
+                    chatId = null
+                    pendingChatHighlight = null
+                },
                 onOpenProfile = { contactProfileId = it },
                 readOnly = chatReadOnly,
                 // 只读页里解封：档案页收起、聊天页原地恢复可写，退出聊天页回到活跃会话列表
@@ -214,7 +271,12 @@ fun MemberSpace(
                     chatReadOnly = false
                 },
                 // 只读页里彻底删除：收起聊天页，露出下面的归档页
-                onDeleted = { chatId = null },
+                onDeleted = {
+                    chatId = null
+                    pendingChatHighlight = null
+                },
+                highlightMessageId = pendingChatHighlight,
+                onHighlightConsumed = { pendingChatHighlight = null },
             )
         }
     }
@@ -233,13 +295,21 @@ fun MemberSpace(
                 me = member,
                 store = store,
                 groupId = gid,
-                onBack = { groupChatId = null },
+                onBack = {
+                    groupChatId = null
+                    pendingGroupHighlight = null
+                },
                 readOnly = groupReadOnly,
                 onUnarchive = {
                     archiveOpen = false
                     groupReadOnly = false
                 },
-                onDeleted = { groupChatId = null },
+                onDeleted = {
+                    groupChatId = null
+                    pendingGroupHighlight = null
+                },
+                highlightMessageId = pendingGroupHighlight,
+                onHighlightConsumed = { pendingGroupHighlight = null },
             )
         }
     }
@@ -291,6 +361,7 @@ fun MemberSpace(
                 onGone = { contactProfileId = null },
                 onMessage = { contact ->
                     contactProfileId = null
+                    pendingChatHighlight = null
                     vault.launch {
                         val id = runCatching { store.conversationWith(contact.id) }.getOrNull()
                         withContext(Dispatchers.Main) {
@@ -334,6 +405,7 @@ fun MemberSpace(
                             creatingGroup = false
                             if (id != null && id > 0) {
                                 groupCreating = false
+                                pendingGroupHighlight = null
                                 groupReadOnly = false
                                 groupChatId = id
                                 toast("群聊「$trimmed」建好了")

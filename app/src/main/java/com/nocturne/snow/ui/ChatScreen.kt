@@ -7,6 +7,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -56,6 +57,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -92,10 +94,13 @@ import com.nocturne.snow.data.Vault
 import com.nocturne.snow.media.VoicePlayer
 import com.nocturne.snow.media.VoiceRecorder
 import com.nocturne.snow.theme.LocalQ
+import com.nocturne.snow.theme.QEase
 import com.nocturne.snow.theme.QIcons
 import com.nocturne.snow.theme.QType
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
 /**
@@ -118,6 +123,10 @@ fun ChatScreen(
     readOnly: Boolean = false,
     onUnarchive: (() -> Unit)? = null,
     onDeleted: (() -> Unit)? = null,
+    /** 从搜索结果跳进来时要定位并短暂高亮的那条消息；null 表示默认停在最新消息。 */
+    highlightMessageId: Long? = null,
+    /** 定位完成（或目标已不存在）后回调，由外层清空待高亮状态，避免重复高亮。 */
+    onHighlightConsumed: () -> Unit = {},
 ) {
     val q = LocalQ.current
     val scope = rememberCoroutineScope()
@@ -142,6 +151,8 @@ fun ChatScreen(
     var confirm by remember { mutableStateOf<String?>(null) }
     var deleteSticker by remember { mutableStateOf<Sticker?>(null) }
     var pollsOpen by remember(conversationId) { mutableStateOf(false) }
+    // 搜索跳转过来的短暂高亮：只影响这一条消息的强调色，不改变其他行为
+    var highlightedId by remember(conversationId) { mutableStateOf<Long?>(null) }
 
     val stickers by store.observeStickers().collectAsStateWithLifecycle(initialValue = emptyList())
 
@@ -276,6 +287,31 @@ fun ChatScreen(
     val cancelThreshold = with(density) { 72.dp.toPx() }
     val listState = rememberLazyListState()
 
+    // 从搜索结果定位到目标消息：等消息加载后算出它在倒序列表里的 index 并滚过去；
+    // 目标已被删除时安全停在最新位置，不崩溃。
+    val latestMessages by rememberUpdatedState(messages)
+    LaunchedEffect(highlightMessageId) {
+        val target = highlightMessageId ?: return@LaunchedEffect
+        val list = withTimeoutOrNull(1500) {
+            snapshotFlow { latestMessages }.first { it.isNotEmpty() }
+        }
+        if (list != null) {
+            val index = list.asReversed().indexOfFirst { it.id == target }
+            if (index >= 0) {
+                listState.scrollToItem(index)
+                highlightedId = target
+            }
+        }
+        onHighlightConsumed()
+    }
+    // 高亮停留约 1.6 秒后自动淡出
+    LaunchedEffect(highlightedId) {
+        if (highlightedId != null) {
+            delay(1600)
+            highlightedId = null
+        }
+    }
+
     Box(
         Modifier
             .fillMaxSize()
@@ -389,6 +425,7 @@ fun ChatScreen(
                                 store = store,
                                 player = player,
                                 stickerTick = stickers,
+                                highlighted = message.id == highlightedId,
                                 canRetry = !readOnly,
                                 onRetry = {
                                     scope.launch {
@@ -765,6 +802,7 @@ private fun MessageBubble(
     store: MemberStore,
     player: VoicePlayer,
     stickerTick: Any? = null,
+    highlighted: Boolean = false,
     canRetry: Boolean = true,
     onRetry: () -> Unit,
     onOpenImage: (File) -> Unit,
@@ -781,9 +819,25 @@ private fun MessageBubble(
         bottomStart = 18.dp,
         bottomEnd = 18.dp,
     )
+    val highlightShape = RoundedCornerShape(14.dp)
+    val highlightBg by animateColorAsState(
+        if (highlighted) q.container else Color.Transparent,
+        tween(if (highlighted) 180 else 560, easing = QEase.standard),
+        label = "messageHighlightBg",
+    )
+    val highlightEdge by animateColorAsState(
+        if (highlighted) q.primary else Color.Transparent,
+        tween(if (highlighted) 180 else 560, easing = QEase.standard),
+        label = "messageHighlightEdge",
+    )
 
     Row(
-        Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        Modifier
+            .fillMaxWidth()
+            .clip(highlightShape)
+            .background(highlightBg)
+            .border(1.dp, highlightEdge, highlightShape)
+            .padding(vertical = 6.dp),
         horizontalArrangement = if (fromMe) Arrangement.End else Arrangement.Start,
         verticalAlignment = Alignment.Bottom,
     ) {

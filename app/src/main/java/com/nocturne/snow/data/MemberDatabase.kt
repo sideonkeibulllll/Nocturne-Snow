@@ -379,10 +379,59 @@ data class ContactStats(
     val lastAt: Long? = null,
 )
 
+/* ----------------------------------------------------------------------------
+ * 消息搜索：只读查询当前成员自己的库，不新增表、不改表结构
+ * ------------------------------------------------------------------------- */
+
+/** 私聊消息搜索结果行：消息 + 所属联系人 + 会话是否已封存。 */
+data class PrivateMessageSearchRow(
+    val id: Long,
+    val conversationId: Long,
+    val cName: String,
+    val cTint: String,
+    val cMemberId: Long?,
+    val senderContactId: Long?,
+    val kind: String,
+    val text: String,
+    val media: String?,
+    val durationMs: Int,
+    val createdAt: Long,
+    val status: String,
+    val archived: Boolean,
+)
+
+/** 群消息搜索结果行：群消息 + 群名/头像色 + 发言人名字 + 群聊是否已封存。 */
+data class GroupMessageSearchRow(
+    val id: Long,
+    val groupId: Long,
+    val gName: String,
+    val gTint: String,
+    val senderContactId: Long?,
+    val senderName: String?,
+    val kind: String,
+    val text: String,
+    val media: String?,
+    val durationMs: Int,
+    val createdAt: Long,
+    val status: String,
+    val archived: Boolean,
+)
+
 @Dao
 interface ContactDao {
     @Query("SELECT * FROM contacts ORDER BY (memberId IS NULL), createdAt, id")
     fun observeAll(): Flow<List<Contact>>
+
+    /** 搜索联系人：名字或简介命中；pattern 已由调用方转义并包上 %。 */
+    @Query(
+        "SELECT * FROM contacts WHERE name LIKE :pattern ESCAPE '\\' OR bio LIKE :pattern ESCAPE '\\' " +
+            "ORDER BY (memberId IS NULL), createdAt, id LIMIT :limit",
+    )
+    suspend fun search(pattern: String, limit: Int): List<Contact>
+
+    /** 关键词为空时展示全部联系人。 */
+    @Query("SELECT * FROM contacts ORDER BY (memberId IS NULL), createdAt, id LIMIT :limit")
+    suspend fun list(limit: Int): List<Contact>
 
     @Query("SELECT COUNT(*) FROM contacts")
     fun observeCount(): Flow<Int>
@@ -490,6 +539,26 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE id = :id")
     suspend fun byId(id: Long): Message?
 
+    /**
+     * 搜索当前成员世界里的私聊消息：按 kind 匹配原文或预览串（[图片] / [语音] N″ / [表情]），
+     * 排除表情落库时的 builtin: 前缀（STICKER 只匹配 [表情]）。
+     * pattern 为 null 表示只按类型筛选；kind 为 null 表示不限类型。
+     */
+    @Query(
+        "SELECT m.id AS id, m.conversationId AS conversationId, ct.name AS cName, ct.tint AS cTint, " +
+            "ct.memberId AS cMemberId, m.senderContactId AS senderContactId, m.kind AS kind, m.text AS text, " +
+            "m.media AS media, m.durationMs AS durationMs, m.createdAt AS createdAt, m.status AS status, " +
+            "EXISTS(SELECT 1 FROM archived_conversations a WHERE a.conversationId = m.conversationId) AS archived " +
+            "FROM messages m JOIN conversations c ON c.id = m.conversationId JOIN contacts ct ON ct.id = c.contactId " +
+            "WHERE (:kind IS NULL OR m.kind = :kind) AND (:pattern IS NULL OR " +
+            "(m.kind = 'TEXT' AND m.text LIKE :pattern ESCAPE '\\') OR " +
+            "(m.kind = 'IMAGE' AND '[图片]' LIKE :pattern ESCAPE '\\') OR " +
+            "(m.kind = 'VOICE' AND ('[语音] ' || ((m.durationMs + 999) / 1000) || '″') LIKE :pattern ESCAPE '\\') OR " +
+            "(m.kind = 'STICKER' AND '[表情]' LIKE :pattern ESCAPE '\\')) " +
+            "ORDER BY m.createdAt DESC, m.id DESC LIMIT :limit",
+    )
+    suspend fun search(pattern: String?, kind: String?, limit: Int): List<PrivateMessageSearchRow>
+
     @Insert
     suspend fun insert(message: Message): Long
 
@@ -576,6 +645,27 @@ interface GroupDao {
 
     @Query("SELECT * FROM group_messages WHERE id = :id")
     suspend fun message(id: Long): GroupMessage?
+
+    /**
+     * 搜索当前成员世界里的群消息：内容按 kind 匹配原文或预览串，群名也纳入匹配；
+     * pattern 为 null 表示只按类型筛选；kind 为 null 表示不限类型。
+     */
+    @Query(
+        "SELECT gm.id AS id, gm.groupId AS groupId, g.name AS gName, g.tint AS gTint, " +
+            "gm.senderContactId AS senderContactId, ct.name AS senderName, gm.kind AS kind, gm.text AS text, " +
+            "gm.media AS media, gm.durationMs AS durationMs, gm.createdAt AS createdAt, gm.status AS status, " +
+            "EXISTS(SELECT 1 FROM archived_groups a WHERE a.groupId = gm.groupId) AS archived " +
+            "FROM group_messages gm JOIN groups g ON g.id = gm.groupId " +
+            "LEFT JOIN contacts ct ON ct.id = gm.senderContactId " +
+            "WHERE (:kind IS NULL OR gm.kind = :kind) AND (:pattern IS NULL OR " +
+            "(g.name LIKE :pattern ESCAPE '\\') OR " +
+            "(gm.kind = 'TEXT' AND gm.text LIKE :pattern ESCAPE '\\') OR " +
+            "(gm.kind = 'IMAGE' AND '[图片]' LIKE :pattern ESCAPE '\\') OR " +
+            "(gm.kind = 'VOICE' AND ('[语音] ' || ((gm.durationMs + 999) / 1000) || '″') LIKE :pattern ESCAPE '\\') OR " +
+            "(gm.kind = 'STICKER' AND '[表情]' LIKE :pattern ESCAPE '\\')) " +
+            "ORDER BY gm.createdAt DESC, gm.id DESC LIMIT :limit",
+    )
+    suspend fun searchMessages(pattern: String?, kind: String?, limit: Int): List<GroupMessageSearchRow>
 
     @Insert
     suspend fun insertMessage(message: GroupMessage): Long
