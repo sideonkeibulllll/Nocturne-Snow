@@ -26,6 +26,10 @@ class MemberStore(
 
     fun observeContacts(): Flow<List<Contact>> = contacts.observeAll()
     fun observeConversations(): Flow<List<ConversationRow>> = conversations.observeAll()
+    /** 活跃会话（不含已封存）：会话列表用这个。 */
+    fun observeActiveConversations(): Flow<List<ConversationRow>> = conversations.observeActive()
+    /** 已封存的会话，按封存时间倒序：归档页用这个。 */
+    fun observeArchivedConversations(): Flow<List<ArchivedConversationRow>> = conversations.observeArchived()
     fun observeConversation(id: Long): Flow<ConversationRow?> = conversations.observeById(id)
     fun observeMessages(conversationId: Long): Flow<List<Message>> = messages.observe(conversationId)
     fun observeUnread(): Flow<Int> = conversations.observeUnread()
@@ -106,6 +110,20 @@ class MemberStore(
         conversations.update(c.copy(pinned = pinned))
     }
 
+    /** 封存一段私聊：未读清零并记下封存时间；会话与消息原样保留，只从活跃列表移出。 */
+    suspend fun archiveConversation(conversationId: Long) {
+        db.withTransaction {
+            val c = conversations.byId(conversationId) ?: return@withTransaction
+            if (c.unread != 0) conversations.update(c.copy(unread = 0))
+            conversations.archive(ArchivedConversation(conversationId, System.currentTimeMillis()))
+        }
+    }
+
+    /** 解封：归档记录删掉，会话按 lastAt 回到活跃列表，之后的新消息恢复正常未读规则。 */
+    suspend fun unarchiveConversation(conversationId: Long) {
+        db.withTransaction { conversations.unarchive(conversationId) }
+    }
+
     suspend fun updateContact(contact: Contact) = contacts.update(contact)
 
     /** 新建一位不属于任何成员的普通联系人。 */
@@ -154,11 +172,13 @@ class MemberStore(
                 ),
             )
             val conv = conversations.byId(conversationId) ?: return@withTransaction
+            // 已封存的会话仍在正常入库，但不计未读
+            val archived = conversations.isArchived(conversationId)
             conversations.update(
                 conv.copy(
                     lastText = content.preview(),
                     lastAt = createdAt,
-                    unread = conv.unread + if (unread) 1 else 0,
+                    unread = conv.unread + if (unread && !archived) 1 else 0,
                 ),
             )
         }
@@ -276,7 +296,15 @@ class MemberStore(
                 else -> text
             }
             conversations.byId(conversationId)?.let {
-                conversations.update(it.copy(lastText = preview, lastAt = createdAt, unread = it.unread + if (unread) 1 else 0))
+                // 对方世界里的这段会话若已封存：镜像照常入库，但保持未读为 0（归档条目靠 lastAt > archivedAt 标记「有新消息」）
+                val archived = conversations.isArchived(conversationId)
+                conversations.update(
+                    it.copy(
+                        lastText = preview,
+                        lastAt = createdAt,
+                        unread = it.unread + if (unread && !archived) 1 else 0,
+                    ),
+                )
             }
         }
     }
@@ -304,6 +332,10 @@ class MemberStore(
     /* ------------------------------------------------------------------ 群聊 */
 
     fun observeGroups(): Flow<List<GroupRow>> = groups.observeAll()
+    /** 活跃群聊（不含已封存）：会话列表用这个。 */
+    fun observeActiveGroups(): Flow<List<GroupRow>> = groups.observeActive()
+    /** 已封存的群聊，按封存时间倒序：归档页用这个。 */
+    fun observeArchivedGroups(): Flow<List<ArchivedGroupRow>> = groups.observeArchived()
     fun observeGroup(id: Long): Flow<Group?> = groups.observe(id)
     fun observeGroupMembers(groupId: Long): Flow<List<Contact>> = groups.observeMembers(groupId)
     fun observeGroupMessages(groupId: Long): Flow<List<GroupMessage>> = groups.observeMessages(groupId)
@@ -327,6 +359,26 @@ class MemberStore(
     suspend fun setGroupPinned(groupId: Long, pinned: Boolean) {
         val g = groups.byId(groupId) ?: return
         groups.update(g.copy(pinned = pinned))
+    }
+
+    /** 封存一个群聊：未读清零并记下封存时间；群聊、成员与消息原样保留，只从活跃列表移出。 */
+    suspend fun archiveGroup(groupId: Long) {
+        db.withTransaction {
+            val g = groups.byId(groupId) ?: return@withTransaction
+            if (g.unread != 0) groups.update(g.copy(unread = 0))
+            groups.archive(ArchivedGroup(groupId, System.currentTimeMillis()))
+        }
+    }
+
+    /** 解封群聊：归档记录删掉，群聊按 lastAt 回到活跃列表。 */
+    suspend fun unarchiveGroup(groupId: Long) {
+        db.withTransaction { groups.unarchive(groupId) }
+    }
+
+    /** 进入群聊时把未读清零。 */
+    suspend fun markGroupRead(groupId: Long) {
+        val g = groups.byId(groupId) ?: return
+        if (g.unread != 0) groups.update(g.copy(unread = 0))
     }
 
     suspend fun addGroupMembers(groupId: Long, contactIds: List<Long>) {

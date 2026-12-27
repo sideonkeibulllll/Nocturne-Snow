@@ -169,6 +169,10 @@ fun GroupCreateSheet(
  * 群聊天页
  * ------------------------------------------------------------------------- */
 
+/**
+ * 群聊天页。readOnly = true 时是封存档案的只读查看：没有输入栏、不能重发、不占键盘高度，
+ * 底部换成「解封」与「彻底删除」两个明确操作。
+ */
 @Composable
 fun GroupChatScreen(
     vault: Vault,
@@ -176,6 +180,9 @@ fun GroupChatScreen(
     store: MemberStore,
     groupId: Long,
     onBack: () -> Unit,
+    readOnly: Boolean = false,
+    onUnarchive: (() -> Unit)? = null,
+    onDeleted: (() -> Unit)? = null,
 ) {
     val q = LocalQ.current
     val scope = rememberCoroutineScope()
@@ -209,6 +216,11 @@ fun GroupChatScreen(
     LaunchedEffect(speakerValid) { if (!speakerValid) speakerId = null }
     val speaker = if (speakerValid) speakerId else null
     val speakerState = rememberUpdatedState(speaker)
+
+    // 只读档案页进入时把群未读清零
+    LaunchedEffect(groupId, readOnly) {
+        if (readOnly) store.markGroupRead(groupId)
+    }
 
     DisposableEffect(groupId) {
         onDispose {
@@ -293,7 +305,7 @@ fun GroupChatScreen(
             Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
-                .imePadding(),
+                .then(if (readOnly) Modifier else Modifier.imePadding()),
         ) {
             /* ---------------- 顶栏 ---------------- */
             Row(
@@ -305,7 +317,7 @@ fun GroupChatScreen(
                     Modifier
                         .weight(1f)
                         .clip(CircleShape)
-                        .clickable { manage = true }
+                        .clickable(enabled = !readOnly) { manage = true }
                         .padding(end = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -319,14 +331,20 @@ fun GroupChatScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Text(
-                            "${members.size} 位成员 · 点这里管理",
-                            style = QType.small,
-                            color = q.inkFaint,
-                        )
+                        if (readOnly) {
+                            QTag("已封存 · 只读", modifier = Modifier.padding(top = 2.dp))
+                        } else {
+                            Text(
+                                "${members.size} 位成员 · 点这里管理",
+                                style = QType.small,
+                                color = q.inkFaint,
+                            )
+                        }
                     }
                 }
-                QIconButton(QIcons.more, { manage = true }, contentDescription = "群管理")
+                if (!readOnly) {
+                    QIconButton(QIcons.more, { manage = true }, contentDescription = "群管理")
+                }
             }
 
             /* ---------------- 消息 ---------------- */
@@ -350,6 +368,7 @@ fun GroupChatScreen(
                                 showHeader = showHeader,
                                 store = store,
                                 player = player,
+                                canRetry = !readOnly,
                                 onRetry = {
                                     scope.launch {
                                         if (!vault.retryGroupImage(message.id)) toast("还是没有发出去")
@@ -366,8 +385,13 @@ fun GroupChatScreen(
                 }
             }
 
-            /* ---------------- 输入栏 ---------------- */
-            Column(
+            /* ---------------- 输入栏（只读档案页换成解封 / 彻底删除） ---------------- */
+            if (readOnly) {
+                ArchivedActionBar(
+                    onUnarchive = { confirm = "unarchive" },
+                    onDelete = { confirm = "archiveDelete" },
+                )
+            } else Column(
                 Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
@@ -604,6 +628,35 @@ fun GroupChatScreen(
             },
             onDismiss = { confirm = null },
         )
+        "unarchive" -> ConfirmDialog(
+            title = "解封群聊「${group?.name ?: ""}」？",
+            body = "解封后这个群聊会回到会话列表，可以继续在群里说话。",
+            confirmText = "解封",
+            danger = false,
+            onConfirm = {
+                scope.launch {
+                    store.unarchiveGroup(groupId)
+                    toast("已解封，可以继续说话了")
+                    if (onUnarchive != null) onUnarchive() else onBack()
+                }
+            },
+            onDismiss = { confirm = null },
+        )
+        "archiveDelete" -> ConfirmDialog(
+            title = "彻底删除群聊「${group?.name ?: ""}」？",
+            body = "群聊、其中的消息、图片与录音都会一并删除，归档记录也不会留下，无法恢复。",
+            confirmText = "彻底删除",
+            onConfirm = {
+                scope.launch {
+                    val media = store.groupMediaOf(groupId)
+                    store.deleteGroup(groupId)
+                    store.deleteMedia(media)
+                    toast("已彻底删除")
+                    if (onDeleted != null) onDeleted() else onBack()
+                }
+            },
+            onDismiss = { confirm = null },
+        )
     }
 }
 
@@ -761,6 +814,7 @@ private fun GroupBubble(
     showHeader: Boolean,
     store: MemberStore,
     player: VoicePlayer,
+    canRetry: Boolean = true,
     onRetry: () -> Unit,
     onOpenImage: (File) -> Unit,
     onPlayError: () -> Unit,
@@ -808,7 +862,7 @@ private fun GroupBubble(
                     .then(if (!fromMe) Modifier.border(1.dp, q.lineSoft, shape) else Modifier),
             ) {
                 when (message.kind) {
-                    Message.KIND_IMAGE -> GroupImageBody(message, store, fromMe, onRetry, onOpenImage)
+                    Message.KIND_IMAGE -> GroupImageBody(message, store, fromMe, canRetry, onRetry, onOpenImage)
                     Message.KIND_VOICE -> GroupVoiceBody(message, store, player, onPlayError)
                     else -> Text(
                         message.text,
@@ -845,6 +899,7 @@ private fun GroupImageBody(
     message: GroupMessage,
     store: MemberStore,
     fromMe: Boolean,
+    canRetry: Boolean,
     onRetry: () -> Unit,
     onOpenImage: (File) -> Unit,
 ) {
@@ -872,17 +927,19 @@ private fun GroupImageBody(
             when (message.status) {
                 Message.STATUS_FAILED -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("这张图片没有发出去", style = QType.small, color = if (fromMe) q.onPrimary else q.inkSoft)
-                    Text(
-                        "重发",
-                        style = QType.label,
-                        color = if (fromMe) q.onPrimary else q.primary,
-                        modifier = Modifier
-                            .padding(top = 8.dp)
-                            .clip(CircleShape)
-                            .border(1.dp, if (fromMe) q.onPrimary else q.primary, CircleShape)
-                            .clickable(onClick = onRetry)
-                            .padding(horizontal = 12.dp, vertical = 5.dp),
-                    )
+                    if (canRetry) {
+                        Text(
+                            "重发",
+                            style = QType.label,
+                            color = if (fromMe) q.onPrimary else q.primary,
+                            modifier = Modifier
+                                .padding(top = 8.dp)
+                                .clip(CircleShape)
+                                .border(1.dp, if (fromMe) q.onPrimary else q.primary, CircleShape)
+                                .clickable(onClick = onRetry)
+                                .padding(horizontal = 12.dp, vertical = 5.dp),
+                        )
+                    }
                 }
                 else -> CircularProgressIndicator(
                     modifier = Modifier.size(18.dp),

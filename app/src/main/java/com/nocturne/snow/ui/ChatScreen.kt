@@ -97,6 +97,9 @@ import java.io.File
  *
  * 左侧是对方的气泡，右侧是「我」的。没有联网也没有 AI，所以对方的话也由主人来写：
  * 点输入栏最左边的头像，可以在「我」与「TA」之间切换说话的人。
+ *
+ * readOnly = true 时是封存档案的只读查看：没有输入栏、不能重发、不占键盘高度，
+ * 底部换成「解封」与「彻底删除」两个明确操作。
  */
 @Composable
 fun ChatScreen(
@@ -106,6 +109,9 @@ fun ChatScreen(
     conversationId: Long,
     onBack: () -> Unit,
     onOpenProfile: (Long) -> Unit,
+    readOnly: Boolean = false,
+    onUnarchive: (() -> Unit)? = null,
+    onDeleted: (() -> Unit)? = null,
 ) {
     val q = LocalQ.current
     val scope = rememberCoroutineScope()
@@ -134,20 +140,25 @@ fun ChatScreen(
     val speaker = if (speakAsOther) contactId else null
     val speakerState = rememberUpdatedState(speaker)
 
-    // 进来时：恢复草稿、清未读
-    LaunchedEffect(contactId) {
+    // 进来时：清未读；可写时才恢复草稿（只读档案不改动会话草稿）
+    LaunchedEffect(contactId, readOnly) {
         if (contactId != null) {
-            val draft = row?.conversation?.draft.orEmpty()
-            if (text.isEmpty() && draft.isNotEmpty()) text = draft
+            if (!readOnly) {
+                val draft = row?.conversation?.draft.orEmpty()
+                if (text.isEmpty() && draft.isNotEmpty()) text = draft
+            }
             store.markRead(conversationId)
         }
     }
-    // 离开时：存草稿、停播放、放弃未完成的录音
+    // 离开时：可写时存草稿；停播放、放弃未完成的录音
     val latestText by rememberUpdatedState(text)
+    val latestReadOnly by rememberUpdatedState(readOnly)
     DisposableEffect(conversationId) {
         onDispose {
-            val draft = latestText
-            vault.launch { store.setDraft(conversationId, draft) }
+            if (!latestReadOnly) {
+                val draft = latestText
+                vault.launch { store.setDraft(conversationId, draft) }
+            }
             player.stop()
             recorder.cancel()
         }
@@ -227,7 +238,7 @@ fun ChatScreen(
             Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
-                .imePadding(),
+                .then(if (readOnly) Modifier else Modifier.imePadding()),
         ) {
             /* ---------------- 顶栏 ---------------- */
             Row(
@@ -235,12 +246,12 @@ fun ChatScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 QIconButton(QIcons.arrowLeft, onBack, contentDescription = "返回")
-                // 点头像与名字进入联系人资料页；清空 / 删除对话仍在右侧「更多」菜单里
+                // 点头像与名字进入联系人资料页；清空 / 删除对话仍在右侧「更多」菜单里（只读档案页都没有）
                 Row(
                     Modifier
                         .weight(1f)
                         .clip(CircleShape)
-                        .clickable { row?.conversation?.contactId?.let(onOpenProfile) }
+                        .clickable(enabled = !readOnly) { row?.conversation?.contactId?.let(onOpenProfile) }
                         .padding(end = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -254,30 +265,36 @@ fun ChatScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Text(
-                            if (row?.cMemberId != null) "同住的成员" else "联系人",
-                            style = QType.small,
-                            color = q.inkFaint,
-                        )
+                        if (readOnly) {
+                            QTag("已封存 · 只读", modifier = Modifier.padding(top = 2.dp))
+                        } else {
+                            Text(
+                                if (row?.cMemberId != null) "同住的成员" else "联系人",
+                                style = QType.small,
+                                color = q.inkFaint,
+                            )
+                        }
                     }
                 }
-                Box {
-                    QIconButton(QIcons.more, { menu = true }, contentDescription = "更多操作")
-                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        DropdownMenuItem(
-                            text = { Text("清空聊天记录") },
-                            onClick = {
-                                menu = false
-                                confirm = "clear"
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("删除这段对话") },
-                            onClick = {
-                                menu = false
-                                confirm = "delete"
-                            },
-                        )
+                if (!readOnly) {
+                    Box {
+                        QIconButton(QIcons.more, { menu = true }, contentDescription = "更多操作")
+                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("清空聊天记录") },
+                                onClick = {
+                                    menu = false
+                                    confirm = "clear"
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("删除这段对话") },
+                                onClick = {
+                                    menu = false
+                                    confirm = "delete"
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -301,6 +318,7 @@ fun ChatScreen(
                                 row = row,
                                 store = store,
                                 player = player,
+                                canRetry = !readOnly,
                                 onRetry = {
                                     scope.launch {
                                         if (!vault.retryImage(message.id)) toast("还是没有发出去")
@@ -317,8 +335,13 @@ fun ChatScreen(
                 }
             }
 
-            /* ---------------- 输入栏 ---------------- */
-            Column(
+            /* ---------------- 输入栏（只读档案页换成解封 / 彻底删除） ---------------- */
+            if (readOnly) {
+                ArchivedActionBar(
+                    onUnarchive = { confirm = "unarchive" },
+                    onDelete = { confirm = "archiveDelete" },
+                )
+            } else Column(
                 Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
@@ -513,6 +536,35 @@ fun ChatScreen(
             },
             onDismiss = { confirm = null },
         )
+        "unarchive" -> ConfirmDialog(
+            title = "解封这段对话？",
+            body = "解封后它会回到会话列表，可以继续说话，新消息也会恢复正常未读规则。",
+            confirmText = "解封",
+            danger = false,
+            onConfirm = {
+                scope.launch {
+                    store.unarchiveConversation(conversationId)
+                    toast("已解封，可以继续说话了")
+                    if (onUnarchive != null) onUnarchive() else onBack()
+                }
+            },
+            onDismiss = { confirm = null },
+        )
+        "archiveDelete" -> ConfirmDialog(
+            title = "彻底删除这段对话？",
+            body = "这段对话、其中的图片与录音都会一并删除，归档记录也不会留下，无法恢复。",
+            confirmText = "彻底删除",
+            onConfirm = {
+                scope.launch {
+                    val media = store.mediaOf(conversationId)
+                    store.deleteConversation(conversationId)
+                    store.deleteMedia(media)
+                    toast("已彻底删除")
+                    if (onDeleted != null) onDeleted() else onBack()
+                }
+            },
+            onDismiss = { confirm = null },
+        )
     }
 }
 
@@ -547,6 +599,7 @@ private fun MessageBubble(
     row: com.nocturne.snow.data.ConversationRow?,
     store: MemberStore,
     player: VoicePlayer,
+    canRetry: Boolean = true,
     onRetry: () -> Unit,
     onOpenImage: (File) -> Unit,
     onPlayError: () -> Unit,
@@ -580,7 +633,7 @@ private fun MessageBubble(
                     .then(if (!fromMe) Modifier.border(1.dp, q.lineSoft, shape) else Modifier),
             ) {
                 when (message.kind) {
-                    Message.KIND_IMAGE -> ImageBody(message, store, fromMe, onRetry, onOpenImage)
+                    Message.KIND_IMAGE -> ImageBody(message, store, fromMe, canRetry, onRetry, onOpenImage)
                     Message.KIND_VOICE -> VoiceBody(message, store, player, onPlayError)
                     else -> Text(
                         message.text,
@@ -613,7 +666,14 @@ private fun MessageBubble(
 }
 
 @Composable
-private fun ImageBody(message: Message, store: MemberStore, fromMe: Boolean, onRetry: () -> Unit, onOpenImage: (File) -> Unit) {
+private fun ImageBody(
+    message: Message,
+    store: MemberStore,
+    fromMe: Boolean,
+    canRetry: Boolean,
+    onRetry: () -> Unit,
+    onOpenImage: (File) -> Unit,
+) {
     val q = LocalQ.current
     val file = message.media?.let { store.mediaFile(it) }
     val bitmap by rememberBitmap(file)
@@ -638,17 +698,19 @@ private fun ImageBody(message: Message, store: MemberStore, fromMe: Boolean, onR
             when (message.status) {
                 Message.STATUS_FAILED -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("这张图片没有发出去", style = QType.small, color = if (fromMe) q.onPrimary else q.inkSoft)
-                    Text(
-                        "重发",
-                        style = QType.label,
-                        color = if (fromMe) q.onPrimary else q.primary,
-                        modifier = Modifier
-                            .padding(top = 8.dp)
-                            .clip(CircleShape)
-                            .border(1.dp, if (fromMe) q.onPrimary else q.primary, CircleShape)
-                            .clickable(onClick = onRetry)
-                            .padding(horizontal = 12.dp, vertical = 5.dp),
-                    )
+                    if (canRetry) {
+                        Text(
+                            "重发",
+                            style = QType.label,
+                            color = if (fromMe) q.onPrimary else q.primary,
+                            modifier = Modifier
+                                .padding(top = 8.dp)
+                                .clip(CircleShape)
+                                .border(1.dp, if (fromMe) q.onPrimary else q.primary, CircleShape)
+                                .clickable(onClick = onRetry)
+                                .padding(horizontal = 12.dp, vertical = 5.dp),
+                        )
+                    }
                 }
                 else -> CircularProgressIndicator(modifier = Modifier.size(18.dp), color = if (fromMe) q.onPrimary else q.primary, strokeWidth = 2.dp)
             }

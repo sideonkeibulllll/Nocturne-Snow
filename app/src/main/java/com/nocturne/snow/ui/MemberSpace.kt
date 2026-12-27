@@ -67,8 +67,13 @@ fun MemberSpace(
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var chatId by rememberSaveable { mutableStateOf<Long?>(null) }
     var lastChatId by remember { mutableStateOf<Long?>(null) }
+    // 聊天页是否以只读档案的形态打开（从封存档案进入）
+    var chatReadOnly by rememberSaveable { mutableStateOf(false) }
     var groupChatId by rememberSaveable { mutableStateOf<Long?>(null) }
     var lastGroupId by remember { mutableStateOf<Long?>(null) }
+    var groupReadOnly by rememberSaveable { mutableStateOf(false) }
+    // 封存档案页（全屏，从会话页顶栏滑入）
+    var archiveOpen by rememberSaveable { mutableStateOf(false) }
     var selfProfile by rememberSaveable { mutableStateOf(false) }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
     var contactProfileId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -122,8 +127,15 @@ fun MemberSpace(
                         member = member,
                         store = store,
                         onOpenPanel = { requestPanel() },
-                        onOpenChat = { chatId = it },
-                        onOpenGroup = { groupChatId = it },
+                        onOpenChat = {
+                            chatReadOnly = false
+                            chatId = it
+                        },
+                        onOpenGroup = {
+                            groupReadOnly = false
+                            groupChatId = it
+                        },
+                        onOpenArchive = { archiveOpen = true },
                         onGoContacts = { tab = 1 },
                         onNewMember = { editor = EditorRequest.NewMember },
                         onNewGroup = { groupCreating = true },
@@ -132,7 +144,10 @@ fun MemberSpace(
                     1 -> ContactsTab(
                         store = store,
                         vault = vault,
-                        onOpenChat = { chatId = it },
+                        onOpenChat = {
+                            chatReadOnly = false
+                            chatId = it
+                        },
                         onNewContact = { editor = EditorRequest.NewContact },
                         onEditContact = { editor = EditorRequest.EditContact(it) },
                     )
@@ -152,7 +167,31 @@ fun MemberSpace(
         BottomBar(tab, onSelect = { tab = it })
     }
 
-    // 聊天页从右侧滑入，盖住标签页
+    // 封存档案页：从会话页顶栏滑入，盖住标签页；只读聊天页再盖在它上面
+    // （写在聊天页之前，这样只读聊天页的返回键优先于档案页）
+    AnimatedVisibility(
+        visible = archiveOpen,
+        enter = slideInHorizontally(tween(380, easing = QEase.emphasized)) { it } + fadeIn(tween(200)),
+        exit = slideOutHorizontally(tween(220, easing = QEase.accel)) { it } + fadeOut(tween(160)),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        ArchiveScreen(
+            vault = vault,
+            member = member,
+            store = store,
+            onBack = { archiveOpen = false },
+            onOpenChat = {
+                chatReadOnly = true
+                chatId = it
+            },
+            onOpenGroup = {
+                groupReadOnly = true
+                groupChatId = it
+            },
+        )
+    }
+
+    // 聊天页从右侧滑入，盖住标签页；从归档进入时是只读档案形态
     AnimatedVisibility(
         visible = chatId != null,
         enter = slideInHorizontally(tween(380, easing = QEase.emphasized)) { it } + fadeIn(tween(200)),
@@ -168,11 +207,19 @@ fun MemberSpace(
                 conversationId = id,
                 onBack = { chatId = null },
                 onOpenProfile = { contactProfileId = it },
+                readOnly = chatReadOnly,
+                // 只读页里解封：档案页收起、聊天页原地恢复可写，退出聊天页回到活跃会话列表
+                onUnarchive = {
+                    archiveOpen = false
+                    chatReadOnly = false
+                },
+                // 只读页里彻底删除：收起聊天页，露出下面的归档页
+                onDeleted = { chatId = null },
             )
         }
     }
 
-    // 群聊页同样从右侧滑入，盖住标签页
+    // 群聊页同样从右侧滑入，盖住标签页；从归档进入时是只读档案形态
     AnimatedVisibility(
         visible = groupChatId != null,
         enter = slideInHorizontally(tween(380, easing = QEase.emphasized)) { it } + fadeIn(tween(200)),
@@ -187,6 +234,12 @@ fun MemberSpace(
                 store = store,
                 groupId = gid,
                 onBack = { groupChatId = null },
+                readOnly = groupReadOnly,
+                onUnarchive = {
+                    archiveOpen = false
+                    groupReadOnly = false
+                },
+                onDeleted = { groupChatId = null },
             )
         }
     }
@@ -241,7 +294,10 @@ fun MemberSpace(
                     vault.launch {
                         val id = runCatching { store.conversationWith(contact.id) }.getOrNull()
                         withContext(Dispatchers.Main) {
-                            if (id != null && id > 0) chatId = id
+                            if (id != null && id > 0) {
+                                chatReadOnly = false
+                                chatId = id
+                            }
                         }
                     }
                 },
@@ -278,6 +334,7 @@ fun MemberSpace(
                             creatingGroup = false
                             if (id != null && id > 0) {
                                 groupCreating = false
+                                groupReadOnly = false
                                 groupChatId = id
                                 toast("群聊「$trimmed」建好了")
                             } else {

@@ -161,6 +161,9 @@ object QIcons {
         )
     }
     val bookmark: ImageVector by lazy { qIcon("bookmark", "M6,4 H18 V20.5 L12,16.3 L6,20.5 Z") }
+    val archive: ImageVector by lazy {
+        qIcon("archive", "M3.5,4.5 H20.5 V8.5 H3.5 Z", "M5.5,8.5 V19.5 H18.5 V8.5", "M9.5,12.5 H14.5")
+    }
     val share: ImageVector by lazy { qIcon("share", "M12,15.5 V3.5", "M7.5,8 L12,3.5 L16.5,8", "M5,13.5 V19.5 C5,20.3 5.7,21 6.5,21 H17.5 C18.3,21 19,20.3 19,19.5 V13.5") }
     val volume: ImageVector by lazy { qIcon("volume", "M4,9.5 H8 L13,5.5 V18.5 L8,14.5 H4 Z", "M16.5,9 C17.6,9.8 17.6,14.2 16.5,15", "M18.5,6.5 C21,8.5 21,15.5 18.5,17.5") }
     val more: ImageVector by lazy {

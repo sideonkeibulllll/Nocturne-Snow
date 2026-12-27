@@ -184,6 +184,58 @@ data class GroupRow(
     val memberCount: Int,
 )
 
+/* ----------------------------------------------------------------------------
+ * 归档封存：只属于当前成员自己的只读整理，独立小表；删会话/群聊时级联清掉
+ * ------------------------------------------------------------------------- */
+
+@Entity(
+    tableName = "archived_conversations",
+    foreignKeys = [
+        ForeignKey(
+            entity = Conversation::class,
+            parentColumns = ["id"],
+            childColumns = ["conversationId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+)
+data class ArchivedConversation(
+    @PrimaryKey val conversationId: Long,
+    val archivedAt: Long,
+)
+
+@Entity(
+    tableName = "archived_groups",
+    foreignKeys = [
+        ForeignKey(
+            entity = Group::class,
+            parentColumns = ["id"],
+            childColumns = ["groupId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+)
+data class ArchivedGroup(
+    @PrimaryKey val groupId: Long,
+    val archivedAt: Long,
+)
+
+/** 归档列表行：私聊会话 + 联系人信息 + 封存时间。 */
+data class ArchivedConversationRow(
+    @Embedded val conversation: Conversation,
+    val cName: String,
+    val cTint: String,
+    val cMemberId: Long?,
+    val archivedAt: Long,
+)
+
+/** 归档列表行：群聊 + 真实成员数 + 封存时间。 */
+data class ArchivedGroupRow(
+    @Embedded val group: Group,
+    val memberCount: Int,
+    val archivedAt: Long,
+)
+
 /** 自己资料页的真实统计：当前成员世界里的非空会话数、消息总数、联系人数量。 */
 data class MemberStats(
     val conversations: Int = 0,
@@ -230,11 +282,38 @@ interface ConversationDao {
     )
     fun observeAll(): Flow<List<ConversationRow>>
 
+    /** 活跃会话：过滤掉已封存的，按置顶与最近活动排序。 */
+    @Query(
+        "SELECT c.*, ct.name AS cName, ct.tint AS cTint, ct.memberId AS cMemberId " +
+            "FROM conversations c JOIN contacts ct ON ct.id = c.contactId " +
+            "WHERE c.id NOT IN (SELECT conversationId FROM archived_conversations) " +
+            "ORDER BY c.pinned DESC, c.lastAt DESC, c.id DESC",
+    )
+    fun observeActive(): Flow<List<ConversationRow>>
+
+    /** 归档会话：按封存时间倒序。 */
+    @Query(
+        "SELECT c.*, ct.name AS cName, ct.tint AS cTint, ct.memberId AS cMemberId, a.archivedAt AS archivedAt " +
+            "FROM conversations c JOIN contacts ct ON ct.id = c.contactId " +
+            "JOIN archived_conversations a ON a.conversationId = c.id " +
+            "ORDER BY a.archivedAt DESC, c.id DESC",
+    )
+    fun observeArchived(): Flow<List<ArchivedConversationRow>>
+
     @Query(
         "SELECT c.*, ct.name AS cName, ct.tint AS cTint, ct.memberId AS cMemberId " +
             "FROM conversations c JOIN contacts ct ON ct.id = c.contactId WHERE c.id = :id",
     )
     fun observeById(id: Long): Flow<ConversationRow?>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun archive(entry: ArchivedConversation)
+
+    @Query("DELETE FROM archived_conversations WHERE conversationId = :conversationId")
+    suspend fun unarchive(conversationId: Long)
+
+    @Query("SELECT EXISTS(SELECT 1 FROM archived_conversations WHERE conversationId = :conversationId)")
+    suspend fun isArchived(conversationId: Long): Boolean
 
     @Query("SELECT * FROM conversations WHERE id = :id")
     suspend fun byId(id: Long): Conversation?
@@ -299,6 +378,28 @@ interface GroupDao {
     )
     fun observeAll(): Flow<List<GroupRow>>
 
+    /** 活跃群聊：过滤掉已封存的。 */
+    @Query(
+        "SELECT g.*, (SELECT COUNT(*) FROM group_members gm WHERE gm.groupId = g.id) AS memberCount " +
+            "FROM groups g WHERE g.id NOT IN (SELECT groupId FROM archived_groups) " +
+            "ORDER BY g.pinned DESC, g.lastAt DESC, g.id DESC",
+    )
+    fun observeActive(): Flow<List<GroupRow>>
+
+    /** 归档群聊：按封存时间倒序。 */
+    @Query(
+        "SELECT g.*, (SELECT COUNT(*) FROM group_members gm WHERE gm.groupId = g.id) AS memberCount, a.archivedAt AS archivedAt " +
+            "FROM groups g JOIN archived_groups a ON a.groupId = g.id " +
+            "ORDER BY a.archivedAt DESC, g.id DESC",
+    )
+    fun observeArchived(): Flow<List<ArchivedGroupRow>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun archive(entry: ArchivedGroup)
+
+    @Query("DELETE FROM archived_groups WHERE groupId = :groupId")
+    suspend fun unarchive(groupId: Long)
+
     @Query("SELECT * FROM groups WHERE id = :id")
     fun observe(id: Long): Flow<Group?>
 
@@ -360,8 +461,12 @@ interface GroupDao {
 }
 
 @Database(
-    entities = [Contact::class, Conversation::class, Message::class, Group::class, GroupMember::class, GroupMessage::class],
-    version = 2,
+    entities = [
+        Contact::class, Conversation::class, Message::class,
+        Group::class, GroupMember::class, GroupMessage::class,
+        ArchivedConversation::class, ArchivedGroup::class,
+    ],
+    version = 3,
     exportSchema = false,
 )
 abstract class MemberDatabase : RoomDatabase() {
@@ -402,7 +507,25 @@ abstract class MemberDatabase : RoomDatabase() {
             }
         }
 
-        val MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2)
+        /** 版本 2 → 3：新增归档封存两张小表，只建表不动旧数据；删会话/群聊时级联清掉归档记录。 */
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `archived_conversations` (" +
+                        "`conversationId` INTEGER NOT NULL, `archivedAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`conversationId`), " +
+                        "FOREIGN KEY(`conversationId`) REFERENCES `conversations`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `archived_groups` (" +
+                        "`groupId` INTEGER NOT NULL, `archivedAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`groupId`), " +
+                        "FOREIGN KEY(`groupId`) REFERENCES `groups`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+            }
+        }
+
+        val MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
     }
 }
 

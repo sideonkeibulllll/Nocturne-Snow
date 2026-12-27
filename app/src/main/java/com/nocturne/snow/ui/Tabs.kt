@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -65,19 +66,22 @@ fun ConversationsTab(
     onOpenPanel: () -> Unit,
     onOpenChat: (Long) -> Unit,
     onOpenGroup: (Long) -> Unit,
+    onOpenArchive: () -> Unit,
     onGoContacts: () -> Unit,
     onNewMember: () -> Unit,
     onNewGroup: () -> Unit,
 ) {
     val q = LocalQ.current
     val systemName by vault.systemName.collectAsStateWithLifecycle()
-    val rows by store.observeConversations().collectAsStateWithLifecycle(initialValue = emptyList())
-    val groups by store.observeGroups().collectAsStateWithLifecycle(initialValue = emptyList())
+    // 活跃列表：已封存的会话与群聊不在这里出现
+    val rows by store.observeActiveConversations().collectAsStateWithLifecycle(initialValue = emptyList())
+    val groups by store.observeActiveGroups().collectAsStateWithLifecycle(initialValue = emptyList())
     val entries = remember(rows, groups) {
         (rows.map { ChatEntry.Private(it) } + groups.map { ChatEntry.GroupChat(it) })
             .sortedWith(compareByDescending<ChatEntry> { it.pinned }.thenByDescending { it.lastAt })
     }
     var actionsFor by remember { mutableStateOf<ChatEntry?>(null) }
+    var confirmArchive by remember { mutableStateOf<ChatEntry?>(null) }
     var confirmDelete by remember { mutableStateOf<ChatEntry?>(null) }
 
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
@@ -85,9 +89,10 @@ fun ConversationsTab(
             Modifier.fillMaxWidth().height(64.dp).padding(start = 20.dp, end = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // 顶栏上的身份胶囊：点开的是身份面板，不是直接切换
+            // 顶栏上的身份胶囊：点开的是身份面板，不是直接切换（限宽，给右侧的图标按钮留位置）
             Row(
                 Modifier
+                    .widthIn(max = 132.dp)
                     .clip(CircleShape)
                     .background(q.surface)
                     .border(1.dp, q.lineSoft, CircleShape)
@@ -97,10 +102,19 @@ fun ConversationsTab(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Avatar(member.name, member.tint, 24.dp)
-                Text(member.name, style = QType.sub, color = q.ink)
+                Text(
+                    member.name,
+                    style = QType.sub,
+                    color = q.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
                 Icon(QIcons.chevronDown, contentDescription = "打开身份面板", tint = q.inkFaint, modifier = Modifier.size(16.dp))
             }
             Spacer(Modifier.weight(1f))
+            QIconButton(QIcons.archive, onOpenArchive, contentDescription = "封存档案", filled = true, size = 40.dp, iconSize = 18.dp)
+            Spacer(Modifier.width(6.dp))
             QIconButton(QIcons.group, onNewGroup, contentDescription = "新建群聊", filled = true, size = 40.dp, iconSize = 18.dp)
             Spacer(Modifier.width(6.dp))
             QButton("新成员", onNewMember, variant = BtnVariant.Tonal, size = BtnSize.Sm, icon = QIcons.plus)
@@ -165,6 +179,16 @@ fun ConversationsTab(
             )
             Spacer(Modifier.height(8.dp))
             QButton(
+                text = if (target is ChatEntry.GroupChat) "封存这个群聊" else "封存这段对话",
+                onClick = {
+                    actionsFor = null
+                    confirmArchive = target
+                },
+                variant = BtnVariant.Tonal,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
+            QButton(
                 text = if (target is ChatEntry.GroupChat) "删除这个群聊" else "删除这段对话",
                 onClick = {
                     actionsFor = null
@@ -173,6 +197,37 @@ fun ConversationsTab(
                 variant = BtnVariant.Outlined,
                 modifier = Modifier.fillMaxWidth(),
             )
+        }
+    }
+
+    confirmArchive?.let { target ->
+        when (target) {
+            is ChatEntry.Private -> {
+                val id = target.row.conversation.id
+                ConfirmDialog(
+                    title = "封存这段对话？",
+                    body = "封存后这段会话会从会话列表移到归档，只能只读查看，随时可以解封。",
+                    confirmText = "封存",
+                    danger = false,
+                    onConfirm = {
+                        vault.launch { store.archiveConversation(id) }
+                    },
+                    onDismiss = { confirmArchive = null },
+                )
+            }
+            is ChatEntry.GroupChat -> {
+                val id = target.row.group.id
+                ConfirmDialog(
+                    title = "封存群聊「${target.name}」？",
+                    body = "封存后这个群聊会从会话列表移到归档，只能只读查看，随时可以解封。",
+                    confirmText = "封存",
+                    danger = false,
+                    onConfirm = {
+                        vault.launch { store.archiveGroup(id) }
+                    },
+                    onDismiss = { confirmArchive = null },
+                )
+            }
         }
     }
 
