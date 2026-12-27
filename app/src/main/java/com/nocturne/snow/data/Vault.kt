@@ -149,6 +149,18 @@ class Vault(context: Context) {
         _pendingOpenChat.value = null
     }
 
+    /** 点击被@提醒后要打开的群聊目标；由 MemberSpace 消费。 */
+    private val _pendingOpenMention = MutableStateFlow<NotificationHelper.MentionTarget?>(null)
+    val pendingOpenMention: StateFlow<NotificationHelper.MentionTarget?> = _pendingOpenMention
+
+    fun requestOpenMention(target: NotificationHelper.MentionTarget) {
+        _pendingOpenMention.value = target
+    }
+
+    fun consumeOpenMention() {
+        _pendingOpenMention.value = null
+    }
+
     private val _aiTyping = MutableStateFlow<Set<Pair<Long, Long>>>(emptySet())
     /** 正在按节奏发主动/定时消息的私聊（人类成员 id 对 会话 id）：聊天页据此显示「正在输入…」。 */
     val aiTyping: StateFlow<Set<Pair<Long, Long>>> = _aiTyping
@@ -1006,6 +1018,7 @@ class Vault(context: Context) {
             runCatching {
                 val now = System.currentTimeMillis()
                 val departed = isDepartedConversation(store, conversationId)
+                val mentions = if (content is Content.Text) privateMentions(store, conversationId, content.text) else ""
                 val message = store.insert(
                     conversationId = conversationId,
                     senderContactId = speakAs,
@@ -1013,6 +1026,7 @@ class Vault(context: Context) {
                     createdAt = now,
                     unread = false,
                     status = if (departed) Message.STATUS_FAILED else Message.STATUS_SENT,
+                    mentions = mentions,
                 )
                 if (departed) throw ContactGoneException()
                 mirror(store, message)
@@ -1087,9 +1101,32 @@ class Vault(context: Context) {
         withContext(Dispatchers.IO) {
             val store = _store.value ?: return@withContext Result.failure(IllegalStateException("没有醒着的成员"))
             runCatching {
-                val message = store.insertGroupMessage(groupId, speakAs, content, System.currentTimeMillis())
+                val plan = computeGroupMentionPlan(store, groupId, speakAs, content)
+                val message = store.insertGroupMessage(
+                    groupId = groupId,
+                    senderContactId = speakAs,
+                    content = content,
+                    createdAt = System.currentTimeMillis(),
+                    mentions = plan.mentions,
+                    mentionMe = plan.flags.mentionMe,
+                    mentionRead = plan.flags.mentionRead,
+                    mentionName = plan.flags.mentionName,
+                )
                 runCatching { mirrorGroupMessage(store, groupId, message) }
                     .onFailure { Log.w(TAG, "mirror group message failed", it) }
+                if (plan.flags.mentionMe) {
+                    store.group(groupId)?.let { group ->
+                        notifyMentionForWorld(
+                            targetMemberId = store.memberId,
+                            syncKey = group.syncKey,
+                            groupId = groupId,
+                            messageId = message.id,
+                            groupName = group.name,
+                            senderName = plan.senderName,
+                            body = groupMessagePreview(message.kind, message.text),
+                        )
+                    }
+                }
                 // 群聊里的 AI 行为：被 @ / 叫名字时回复，开启主动插话时克制地偶尔插一句
                 val owner = _active.value ?: memberDao.byId(store.memberId)
                 if (owner != null) {
@@ -1113,9 +1150,33 @@ class Vault(context: Context) {
     ): GroupMessage? = withContext(Dispatchers.IO) {
         runCatching {
             val store = open(worldOwner)
-            val message = store.insertGroupMessage(groupId, senderContactId, content, System.currentTimeMillis(), unread = unread)
+            val plan = computeGroupMentionPlan(store, groupId, senderContactId, content)
+            val message = store.insertGroupMessage(
+                groupId = groupId,
+                senderContactId = senderContactId,
+                content = content,
+                createdAt = System.currentTimeMillis(),
+                unread = unread,
+                mentions = plan.mentions,
+                mentionMe = plan.flags.mentionMe,
+                mentionRead = plan.flags.mentionRead,
+                mentionName = plan.flags.mentionName,
+            )
             runCatching { mirrorGroupMessage(store, groupId, message) }
                 .onFailure { Log.w(TAG, "mirror ai group message failed", it) }
+            if (plan.flags.mentionMe) {
+                store.group(groupId)?.let { group ->
+                    notifyMentionForWorld(
+                        targetMemberId = store.memberId,
+                        syncKey = group.syncKey,
+                        groupId = groupId,
+                        messageId = message.id,
+                        groupName = group.name,
+                        senderName = plan.senderName,
+                        body = groupMessagePreview(message.kind, message.text),
+                    )
+                }
+            }
             message
         }.getOrNull()
     }
@@ -1349,6 +1410,108 @@ class Vault(context: Context) {
         return ids
     }
 
+    /* ------------------------------------------------------------------ @ 提及 */
+
+    /** 私聊发送时的 @ 识别：只按对端联系人名字匹配，保存名字快照供高亮。 */
+    private suspend fun privateMentions(store: MemberStore, conversationId: Long, text: String): String {
+        if (text.isEmpty()) return ""
+        val conversation = store.conversation(conversationId) ?: return ""
+        val contact = store.contact(conversation.contactId) ?: return ""
+        val member = contact.memberId?.let { memberDao.byId(it) }
+        val candidate = MentionCandidate(
+            memberId = if (member != null) contact.memberId else null,
+            isAi = member?.isAi ?: false,
+            name = contact.name,
+        )
+        return MentionCodec.encode(MentionRules.recognize(text, listOf(candidate)))
+    }
+
+    private data class GroupMentionPlan(
+        val mentions: String,
+        val flags: MentionFlags,
+        val senderName: String,
+    )
+
+    /**
+     * 群聊发送时的 @ 识别与源世界 @我 计算：
+     * 已知名字 = 群内联系人（不含已离开的成员）+ 当前成员自己 + 镜像来的外部联系人快照。
+     */
+    private suspend fun computeGroupMentionPlan(
+        store: MemberStore,
+        groupId: Long,
+        senderContactId: Long?,
+        content: Content,
+    ): GroupMentionPlan {
+        val owner = memberDao.byId(store.memberId)
+        val ownerName = owner?.name?.takeIf { it.isNotBlank() } ?: store.memberName
+        val senderContact = senderContactId
+            ?.takeIf { it != GroupMessage.EXTERNAL_SENDER }
+            ?.let { store.contact(it) }
+        val speakerMemberId = when {
+            senderContactId == null -> store.memberId
+            senderContact != null -> senderContact.memberId
+            else -> null
+        }
+        val senderName = when {
+            senderContactId == null -> ownerName
+            senderContact != null -> senderContact.name
+            else -> "已离开的成员"
+        }
+        if (content !is Content.Text) {
+            return GroupMentionPlan("", MentionFlags(false, true, ""), senderName)
+        }
+        val members = memberDao.all().associateBy { it.id }
+        val candidates = mutableListOf<MentionCandidate>()
+        store.groupMemberIds(groupId).mapNotNull { store.contact(it) }.forEach { c ->
+            val mid = c.memberId
+            if (mid != null) {
+                val m = members[mid] ?: return@forEach // 已离开的成员不算
+                candidates += MentionCandidate(m.id, m.isAi, c.name)
+            } else {
+                candidates += MentionCandidate(null, false, c.name)
+            }
+        }
+        if (owner != null) candidates += MentionCandidate(owner.id, owner.isAi, ownerName)
+        store.groupMessages(groupId)
+            .filter { it.senderContactId == GroupMessage.EXTERNAL_SENDER && it.senderName.isNotBlank() }
+            .forEach { candidates += MentionCandidate(null, false, it.senderName) }
+        val records = MentionRules.recognize(content.text, candidates)
+        val flags = MentionRules.flagsFor(records, store.memberId, owner?.isAi ?: false, speakerMemberId)
+        return GroupMentionPlan(MentionCodec.encode(records), flags, senderName)
+    }
+
+    private fun groupMessagePreview(kind: String, text: String): String = when (kind) {
+        Message.KIND_IMAGE -> "[图片]"
+        Message.KIND_VOICE -> "[语音]"
+        Message.KIND_STICKER -> "[表情]"
+        else -> text
+    }
+
+    /** 发一条被@提醒：只给非 AI 成员；遵守「被@时发送系统通知」开关与系统通知权限。 */
+    private suspend fun notifyMentionForWorld(
+        targetMemberId: Long,
+        syncKey: String,
+        groupId: Long,
+        messageId: Long,
+        groupName: String,
+        senderName: String,
+        body: String,
+    ) {
+        runCatching {
+            if (!_notifyMention.value) return@runCatching
+            val target = memberDao.byId(targetMemberId) ?: return@runCatching
+            if (target.isAi) return@runCatching
+            val context = app
+            if (!NotificationHelper.hasPermission(context)) return@runCatching
+            val tag = NotificationHelper.mentionTag(targetMemberId, syncKey, groupId)
+            val intent = NotificationHelper.openMentionIntent(
+                context,
+                NotificationHelper.MentionTarget(targetMemberId, syncKey, groupId, messageId),
+            )
+            NotificationHelper.notifyMention(context, tag, senderName, groupName, body, intent)
+        }.onFailure { Log.w(TAG, "notify mention failed", it) }
+    }
+
     /** 发送人身份：同住成员（memberId 非空）或普通联系人（只带名字与头像色快照）。 */
     private data class GroupSender(
         val memberId: Long?,
@@ -1423,7 +1586,7 @@ class Vault(context: Context) {
                     .forEach { m ->
                         runCatching {
                             val sender = resolveGroupSender(sourceStore, sourceOwner, m)
-                            mirrorOneMessageTo(targetStore, target, sourceStore, groupId, m, sender)
+                            mirrorOneMessageTo(targetStore, target, sourceStore, groupId, m, sender, notify = false)
                         }.onFailure { Log.w(TAG, "backfill group message ${m.id} failed", it) }
                     }
             }
@@ -1470,6 +1633,7 @@ class Vault(context: Context) {
         targetGroupId: Long,
         message: GroupMessage,
         sender: GroupSender,
+        notify: Boolean = true,
     ) {
         val senderContactId: Long?
         val senderName: String
@@ -1507,7 +1671,10 @@ class Vault(context: Context) {
                 media
             }
         }
-        targetStore.insertMirroredGroupMessage(
+        // 镜像到目标世界时重新计算 @我：目标成员被 @、不是 AI、且不是实际发言人
+        val records = MentionCodec.decode(message.mentions)
+        val flags = MentionRules.flagsFor(records, target.id, target.isAi, sender.memberId)
+        val insertedId = targetStore.insertMirroredGroupMessage(
             groupId = targetGroupId,
             senderContactId = senderContactId,
             senderName = senderName,
@@ -1518,7 +1685,23 @@ class Vault(context: Context) {
             durationMs = message.durationMs,
             createdAt = message.createdAt,
             unread = unread,
+            mentions = message.mentions,
+            mentionMe = flags.mentionMe,
+            mentionRead = flags.mentionRead,
+            mentionName = flags.mentionName,
         )
+        if (notify && flags.mentionMe) {
+            val targetGroup = targetStore.group(targetGroupId)
+            notifyMentionForWorld(
+                targetMemberId = target.id,
+                syncKey = targetGroup?.syncKey.orEmpty(),
+                groupId = targetGroupId,
+                messageId = insertedId,
+                groupName = targetGroup?.name.orEmpty(),
+                senderName = sender.name,
+                body = groupMessagePreview(message.kind, message.text),
+            )
+        }
     }
 
     /**
@@ -1588,6 +1771,7 @@ class Vault(context: Context) {
             createdAt = message.createdAt,
             unread = fromContact,
             quoteText = message.quoteText,
+            mentions = message.mentions,
         )
     }
 

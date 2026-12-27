@@ -38,8 +38,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -291,6 +295,8 @@ private sealed interface ChatEntry {
     val avatar: String
     val preview: String
     val unread: Int
+    /** 群聊里是否有未读的 @我：预览前加「[有人@我]」，进入群聊后清除。 */
+    val hasUnreadMention: Boolean get() = false
 
     data class Private(val row: ConversationRow) : ChatEntry {
         override val key: String get() = "p:${row.conversation.id}"
@@ -312,6 +318,7 @@ private sealed interface ChatEntry {
         override val avatar: String get() = ""
         override val preview: String get() = row.group.lastText
         override val unread: Int get() = row.group.unread
+        override val hasUnreadMention: Boolean get() = row.hasUnreadMention
         val isDefault: Boolean get() = row.group.isDefault || row.group.syncKey == Group.DEFAULT_SYNC_KEY
     }
 }
@@ -363,8 +370,21 @@ private fun ConversationItem(entry: ChatEntry, onClick: () -> Unit, onLongPress:
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
+                val previewText = remember(entry.preview, entry.hasUnreadMention, q.primary) {
+                    if (!entry.hasUnreadMention) {
+                        AnnotatedString(entry.preview)
+                    } else {
+                        buildAnnotatedString {
+                            withStyle(SpanStyle(color = q.primary, fontWeight = FontWeight.SemiBold)) {
+                                append("[有人@我]")
+                            }
+                            append(" ")
+                            append(entry.preview)
+                        }
+                    }
+                }
                 Text(
-                    entry.preview,
+                    previewText,
                     style = QType.small,
                     color = q.inkFaint,
                     maxLines = 1,

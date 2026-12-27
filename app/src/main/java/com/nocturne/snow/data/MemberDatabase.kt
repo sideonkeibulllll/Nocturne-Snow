@@ -91,6 +91,8 @@ data class Message(
     val status: String = STATUS_SENT,
     /** AI 引用回复时，第一条气泡上方显示的对方原话摘要；空字符串表示不引用。 */
     @ColumnInfo(defaultValue = "''") val quoteText: String = "",
+    /** 私聊里 @ 到的对象及当时名字快照（编码见 [MentionCodec]）；空字符串表示没有 @。 */
+    @ColumnInfo(defaultValue = "''") val mentions: String = "",
 ) {
     val fromMe: Boolean get() = senderContactId == null
 
@@ -195,6 +197,14 @@ data class GroupMessage(
     @ColumnInfo(defaultValue = "''") val senderName: String = "",
     /** 发送人头像色快照，与 [senderName] 配套。 */
     @ColumnInfo(defaultValue = "''") val senderTint: String = "",
+    /** 所有被 @ 的成员/联系人及当时名字快照（编码见 [MentionCodec]）。 */
+    @ColumnInfo(defaultValue = "''") val mentions: String = "",
+    /** 这条消息是否 @ 到了本世界的主人（只对非 AI 成员生效）。 */
+    @ColumnInfo(defaultValue = "0") val mentionMe: Boolean = false,
+    /** 本世界主人是否已读这条 @我（默认已读；产生 @我 时为未读）。 */
+    @ColumnInfo(defaultValue = "1") val mentionRead: Boolean = true,
+    /** @ 本世界主人时的名字快照，用于「@你」标签与列表标记。 */
+    @ColumnInfo(defaultValue = "''") val mentionName: String = "",
 ) {
     val fromMe: Boolean get() = senderContactId == null
 
@@ -204,10 +214,11 @@ data class GroupMessage(
     }
 }
 
-/** 群聊列表行：群资料 + 真实成员数。 */
+/** 群聊列表行：群资料 + 真实成员数 + 是否有未读的 @我。 */
 data class GroupRow(
     @Embedded val group: Group,
     val memberCount: Int,
+    val hasUnreadMention: Boolean = false,
 )
 
 /* ----------------------------------------------------------------------------
@@ -819,14 +830,16 @@ interface MessageDao {
 @Dao
 interface GroupDao {
     @Query(
-        "SELECT g.*, (SELECT COUNT(*) FROM group_members gm WHERE gm.groupId = g.id) AS memberCount " +
+        "SELECT g.*, (SELECT COUNT(*) FROM group_members gm WHERE gm.groupId = g.id) AS memberCount, " +
+            "EXISTS(SELECT 1 FROM group_messages gmsg WHERE gmsg.groupId = g.id AND gmsg.mentionMe = 1 AND gmsg.mentionRead = 0) AS hasUnreadMention " +
             "FROM groups g ORDER BY g.pinned DESC, g.lastAt DESC, g.id DESC",
     )
     fun observeAll(): Flow<List<GroupRow>>
 
     /** 活跃群聊：过滤掉已封存的。 */
     @Query(
-        "SELECT g.*, (SELECT COUNT(*) FROM group_members gm WHERE gm.groupId = g.id) AS memberCount " +
+        "SELECT g.*, (SELECT COUNT(*) FROM group_members gm WHERE gm.groupId = g.id) AS memberCount, " +
+            "EXISTS(SELECT 1 FROM group_messages gmsg WHERE gmsg.groupId = g.id AND gmsg.mentionMe = 1 AND gmsg.mentionRead = 0) AS hasUnreadMention " +
             "FROM groups g WHERE g.id NOT IN (SELECT groupId FROM archived_groups) " +
             "ORDER BY g.pinned DESC, g.lastAt DESC, g.id DESC",
     )
@@ -901,6 +914,14 @@ interface GroupDao {
 
     @Query("SELECT * FROM group_messages WHERE id = :id")
     suspend fun message(id: Long): GroupMessage?
+
+    /** 某个群里尚未读的 @我 消息，按时间从早到晚。 */
+    @Query("SELECT * FROM group_messages WHERE groupId = :groupId AND mentionMe = 1 AND mentionRead = 0 ORDER BY createdAt, id")
+    suspend fun unreadMentions(groupId: Long): List<GroupMessage>
+
+    /** 进入群聊时把该群所有未读 @我 标记为已读。 */
+    @Query("UPDATE group_messages SET mentionRead = 1 WHERE groupId = :groupId AND mentionMe = 1 AND mentionRead = 0")
+    suspend fun markMentionsRead(groupId: Long)
 
     /**
      * 搜索当前成员世界里的群消息：内容按 kind 匹配原文或预览串，群名也纳入匹配；
@@ -1141,7 +1162,7 @@ interface MomentDao {
         Sticker::class,
         Moment::class, MomentLike::class, MomentComment::class,
     ],
-    version = 10,
+    version = 11,
     exportSchema = false,
 )
 abstract class MemberDatabase : RoomDatabase() {
@@ -1368,10 +1389,25 @@ abstract class MemberDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * 版本 10 → 11：@ 提及。私聊消息保存 mentions 名字快照；群消息保存 mentions 与
+         * 本世界主人的 mentionMe / mentionRead / mentionName。只加列，不动旧数据。
+         */
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `messages` ADD COLUMN `mentions` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `group_messages` ADD COLUMN `mentions` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `group_messages` ADD COLUMN `mentionMe` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `group_messages` ADD COLUMN `mentionRead` INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE `group_messages` ADD COLUMN `mentionName` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         val MIGRATIONS: Array<Migration> =
             arrayOf(
                 MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5,
                 MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10,
+                MIGRATION_10_11,
             )
     }
 }

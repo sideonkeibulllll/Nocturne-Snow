@@ -241,6 +241,7 @@ class MemberStore(
         unread: Boolean,
         status: String = Message.STATUS_SENT,
         quoteText: String = "",
+        mentions: String = "",
     ): Message {
         var insertedId = 0L
         db.withTransaction {
@@ -256,6 +257,7 @@ class MemberStore(
                     createdAt = createdAt,
                     status = status,
                     quoteText = quoteText,
+                    mentions = mentions,
                 ),
             )
             val conv = conversations.byId(conversationId) ?: return@withTransaction
@@ -405,6 +407,7 @@ class MemberStore(
         createdAt: Long,
         unread: Boolean,
         quoteText: String = "",
+        mentions: String = "",
     ) {
         db.withTransaction {
             messages.insert(
@@ -417,6 +420,7 @@ class MemberStore(
                     durationMs = durationMs,
                     createdAt = createdAt,
                     quoteText = quoteText,
+                    mentions = mentions,
                 ),
             )
             val preview = when (kind) {
@@ -912,6 +916,10 @@ class MemberStore(
     suspend fun groupMessage(id: Long): GroupMessage? = groups.message(id)
     suspend fun groupMessages(groupId: Long): List<GroupMessage> = groups.messagesOf(groupId)
     suspend fun groupMemberIds(groupId: Long): List<Long> = groups.memberIds(groupId)
+    /** 某个群里尚未读的 @我 消息（按时间从早到晚）。 */
+    suspend fun unreadMentions(groupId: Long): List<GroupMessage> = groups.unreadMentions(groupId)
+    /** 进入群聊时把该群所有未读 @我 标记为已读。 */
+    suspend fun markGroupMentionsRead(groupId: Long) = groups.markMentionsRead(groupId)
 
     /**
      * 确保这位成员世界里有且仅有一个默认全员群（syncKey = all-members），
@@ -1025,6 +1033,10 @@ class MemberStore(
         createdAt: Long,
         status: String = Message.STATUS_SENT,
         unread: Boolean = false,
+        mentions: String = "",
+        mentionMe: Boolean = false,
+        mentionRead: Boolean = true,
+        mentionName: String = "",
     ): GroupMessage {
         var insertedId = 0L
         db.withTransaction {
@@ -1045,6 +1057,10 @@ class MemberStore(
                     status = status,
                     senderName = sender?.name ?: "",
                     senderTint = sender?.tint ?: "",
+                    mentions = mentions,
+                    mentionMe = mentionMe,
+                    mentionRead = mentionRead,
+                    mentionName = mentionName,
                 ),
             )
             val who = speakerLabel(senderContactId)
@@ -1100,9 +1116,14 @@ class MemberStore(
         durationMs: Int,
         createdAt: Long,
         unread: Boolean,
-    ) {
+        mentions: String = "",
+        mentionMe: Boolean = false,
+        mentionRead: Boolean = true,
+        mentionName: String = "",
+    ): Long {
+        var insertedId = 0L
         db.withTransaction {
-            groups.insertMessage(
+            insertedId = groups.insertMessage(
                 GroupMessage(
                     groupId = groupId,
                     senderContactId = senderContactId,
@@ -1114,6 +1135,10 @@ class MemberStore(
                     status = Message.STATUS_SENT,
                     senderName = senderName,
                     senderTint = senderTint,
+                    mentions = mentions,
+                    mentionMe = mentionMe,
+                    mentionRead = mentionRead,
+                    mentionName = mentionName,
                 ),
             )
             val who = when {
@@ -1133,6 +1158,7 @@ class MemberStore(
                 )
             }
         }
+        return insertedId
     }
 
     suspend fun finalizeGroup(messageId: Long, content: Content, createdAt: Long) {

@@ -20,6 +20,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -76,7 +78,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -89,6 +96,8 @@ import com.nocturne.snow.data.AiPendingRound
 import com.nocturne.snow.data.Content
 import com.nocturne.snow.data.Member
 import com.nocturne.snow.data.MemberStore
+import com.nocturne.snow.data.MentionCodec
+import com.nocturne.snow.data.MentionRules
 import com.nocturne.snow.data.Message
 import com.nocturne.snow.data.Sticker
 import com.nocturne.snow.data.Vault
@@ -164,7 +173,11 @@ fun ChatScreen(
     val polls by store.observePolls(conversationId).collectAsStateWithLifecycle(initialValue = emptyList())
     val openPollCount = polls.count { !it.poll.closed }
 
-    var text by rememberSaveable { mutableStateOf("") }
+    var input by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
+    val text = input.text
+    // 最近一次光标位置（没有光标时插入 @ 追加到末尾）
+    var lastCursor by remember { mutableStateOf<Int?>(null) }
+    var inputFocused by remember { mutableStateOf(false) }
     var speakAsOther by rememberSaveable { mutableStateOf(false) }
     var voiceMode by rememberSaveable { mutableStateOf(false) }
     var stickerOpen by remember { mutableStateOf(false) }
@@ -198,13 +211,16 @@ fun ChatScreen(
         if (contactId != null) {
             if (!readOnly) {
                 val draft = row?.conversation?.draft.orEmpty()
-                if (text.isEmpty() && draft.isNotEmpty()) text = draft
+                if (input.text.isEmpty() && draft.isNotEmpty()) {
+                    input = TextFieldValue(draft, selection = TextRange(draft.length))
+                    lastCursor = draft.length
+                }
             }
             store.markRead(conversationId)
         }
     }
     // 离开时：可写时存草稿；停播放、放弃未完成的录音
-    val latestText by rememberUpdatedState(text)
+    val latestText by rememberUpdatedState(input.text)
     val latestReadOnly by rememberUpdatedState(readOnly)
     DisposableEffect(conversationId) {
         onDispose {
@@ -290,21 +306,75 @@ fun ChatScreen(
     }
 
     fun sendText() {
-        val toSend = text.trim()
+        val toSend = input.text.trim()
         if (toSend.isEmpty()) return
         val asContact = speakerState.value
-        text = ""
+        input = TextFieldValue("")
+        lastCursor = 0
         scope.launch {
             val result = vault.send(conversationId, asContact, Content.Text(toSend))
             if (result.isFailure) {
                 if (result.exceptionOrNull() is Vault.ContactGoneException) {
                     toast("TA 已经离开，消息发不出去")
                 } else {
-                    text = toSend
+                    input = TextFieldValue(toSend, selection = TextRange(toSend.length))
+                    lastCursor = toSend.length
                     toast("没有发出去，再试一次")
                 }
             }
         }
+    }
+
+    // 私聊里的 @：只做高亮，不产生列表标记、悬浮条与系统通知
+    val mentionNames = remember(row?.cName) {
+        row?.cName?.takeIf { it.isNotBlank() }?.let { listOf(it) } ?: emptyList()
+    }
+    val mentionTransformation = remember(mentionNames, q.primary) {
+        VisualTransformation { textValue ->
+            val ranges = MentionRules.findMentionRanges(textValue.text, mentionNames)
+            if (ranges.isEmpty()) {
+                TransformedText(textValue, OffsetMapping.Identity)
+            } else {
+                TransformedText(
+                    mentionAnnotated(textValue.text, mentionNames, q.primary),
+                    OffsetMapping.Identity,
+                )
+            }
+        }
+    }
+    val mentionQuery = remember(input, inputFocused, voiceMode, stickerOpen) {
+        if (!inputFocused || voiceMode || stickerOpen || !input.selection.collapsed) {
+            null
+        } else {
+            MentionRules.activeQuery(input.text, input.selection.start)
+        }
+    }
+    val mentionCandidates = remember(mentionQuery, mentionNames) {
+        if (mentionQuery == null) emptyList() else MentionRules.filterCandidates(mentionNames, mentionQuery.query)
+    }
+
+    fun insertMention(name: String) {
+        if (readOnly || name.isBlank()) return
+        val raw = input.text
+        val cursor = lastCursor ?: raw.length
+        val result = MentionRules.insertMention(raw, cursor, name)
+        input = TextFieldValue(result.text, selection = TextRange(result.cursor))
+        lastCursor = result.cursor
+        voiceMode = false
+        stickerOpen = false
+        scope.launch {
+            delay(80)
+            runCatching { focusRequester.requestFocus() }
+            keyboard?.show()
+        }
+    }
+
+    fun pickMentionCandidate(name: String) {
+        val cursor = input.selection.start.coerceIn(0, input.text.length)
+        val result = MentionRules.applyCandidate(input.text, cursor, name)
+        if (!result.inserted) return
+        input = TextFieldValue(result.text, selection = TextRange(result.cursor))
+        lastCursor = result.cursor
     }
 
     fun finishTalk(cancel: Boolean) {
@@ -513,6 +583,11 @@ fun ChatScreen(
                                 },
                                 onOpenImage = { viewer = it },
                                 onPlayError = { toast("这条语音放不出来") },
+                                onMention = if (readOnly) {
+                                    null
+                                } else {
+                                    { insertMention(row?.cName.orEmpty()) }
+                                },
                             )
                         }
                     }
@@ -554,6 +629,20 @@ fun ChatScreen(
                     ) {
                         Box(Modifier.size(6.dp).clip(CircleShape).background(q.primary))
                         Text("正在替 ${row?.cName ?: "TA"} 说话", style = QType.small, color = q.onContainer)
+                    }
+                }
+                if (mentionCandidates.isNotEmpty()) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 6.dp)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        mentionCandidates.forEach { name ->
+                            QChip(text = "@$name", onClick = { pickMentionCandidate(name) })
+                        }
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -651,12 +740,22 @@ fun ChatScreen(
                         }
                     } else {
                         QField(
-                            value = text,
-                            onValueChange = { text = it },
+                            value = input,
+                            onValueChange = { updated ->
+                                input = updated
+                                lastCursor = if (updated.selection.collapsed) {
+                                    updated.selection.start
+                                } else {
+                                    updated.selection.end
+                                }
+                            },
                             modifier = Modifier
                                 .weight(1f)
                                 .focusRequester(focusRequester)
-                                .onFocusChanged { if (it.isFocused && stickerOpen) stickerOpen = false },
+                                .onFocusChanged {
+                                    inputFocused = it.isFocused
+                                    if (it.isFocused && stickerOpen) stickerOpen = false
+                                },
                             placeholder = if (speakAsOther) "以 ${row?.cName ?: "TA"} 的身份说话…" else "说点什么…",
                             leading = {
                                 QIconButton(
@@ -672,7 +771,10 @@ fun ChatScreen(
                                 {
                                     QIconButton(
                                         QIcons.close,
-                                        { text = "" },
+                                        {
+                                            input = TextFieldValue("")
+                                            lastCursor = 0
+                                        },
                                         contentDescription = "清空输入",
                                         size = 32.dp,
                                         iconSize = 16.dp,
@@ -682,6 +784,7 @@ fun ChatScreen(
                             } else {
                                 null
                             },
+                            visualTransformation = mentionTransformation,
                         )
                     }
 
@@ -934,12 +1037,14 @@ private fun MessageBubble(
     onRetry: () -> Unit,
     onOpenImage: (File) -> Unit,
     onPlayError: () -> Unit,
+    onMention: (() -> Unit)? = null,
 ) {
     val q = LocalQ.current
     val fromMe = message.fromMe
     val bubbleColor = if (fromMe) q.primary else q.surfaceLow
     val textColor = if (fromMe) q.onPrimary else q.ink
     val isSticker = message.kind == Message.KIND_STICKER
+    val mentionNames = remember(message.mentions) { MentionCodec.names(message.mentions) }
     val shape = RoundedCornerShape(
         topStart = if (fromMe) 18.dp else 4.dp,
         topEnd = if (fromMe) 4.dp else 18.dp,
@@ -969,7 +1074,13 @@ private fun MessageBubble(
         verticalAlignment = Alignment.Bottom,
     ) {
         if (!fromMe) {
-            Avatar(row?.cName ?: "TA", row?.cTint ?: "songyan", 32.dp, avatar = row?.cAvatar)
+            Avatar(
+                row?.cName ?: "TA",
+                row?.cTint ?: "songyan",
+                32.dp,
+                modifier = if (onMention != null) Modifier.mentionLongPress { onMention() } else Modifier,
+                avatar = row?.cAvatar,
+            )
             Spacer(Modifier.width(8.dp))
         }
         Column(horizontalAlignment = if (fromMe) Alignment.End else Alignment.Start) {
@@ -1018,12 +1129,15 @@ private fun MessageBubble(
                         store = store,
                         tick = stickerTick,
                     )
-                    else -> Text(
-                        message.text,
-                        style = QType.body,
-                        color = textColor,
-                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
-                    )
+                    else -> {
+                        val mentionColor = if (fromMe) q.onPrimary else q.primary
+                        Text(
+                            mentionAnnotated(message.text, mentionNames, mentionColor),
+                            style = QType.body,
+                            color = textColor,
+                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
+                        )
+                    }
                 }
             }
             Row(

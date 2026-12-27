@@ -52,6 +52,7 @@ import com.nocturne.snow.data.Contact
 import com.nocturne.snow.data.Group
 import com.nocturne.snow.data.Member
 import com.nocturne.snow.data.MemberStore
+import com.nocturne.snow.data.NotificationHelper
 import com.nocturne.snow.data.Vault
 import com.nocturne.snow.media.ImageStore
 import com.nocturne.snow.theme.LocalQ
@@ -106,6 +107,8 @@ fun MemberSpace(
     val pendingShare by vault.pendingShare.collectAsStateWithLifecycle()
     // 点击 AI 通知后的跳转目标：只有当前醒着的是接收者才直接进这段聊天，否则只打开应用
     val pendingOpenChat by vault.pendingOpenChat.collectAsStateWithLifecycle()
+    // 点击被@提醒后的跳转目标：当前醒着就是被 @ 的成员才直接进群定位，否则只打开身份面板
+    val pendingOpenMention by vault.pendingOpenMention.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val toast = LocalToast.current
 
@@ -183,6 +186,57 @@ fun MemberSpace(
         }
         val intent = manager.createConfirmDeviceCredentialIntent("确认是你", "换一个身份之前，先验证一下锁屏")
         if (intent != null) gateLauncher.launch(intent) else panel = true
+    }
+
+    // 点击被@提醒：当前醒着的就是被 @ 的成员时直接进群并定位高亮那条消息；
+    // 否则只打开身份面板（gate 开启时先走锁屏验证），由主人自己按住切过去，绝不自动换身份。
+    LaunchedEffect(pendingOpenMention, member.id) {
+        val target = pendingOpenMention ?: return@LaunchedEffect
+        vault.consumeOpenMention()
+        runCatching {
+            NotificationHelper.cancelMention(
+                context,
+                NotificationHelper.mentionTag(target.targetMemberId, target.groupSyncKey, target.groupId),
+            )
+        }
+        if (member.isAi || target.targetMemberId != member.id) {
+            requestPanel()
+            return@LaunchedEffect
+        }
+        archiveOpen = false
+        searchOpen = false
+        selfProfile = false
+        settingsOpen = false
+        aiSettingsOpen = false
+        keptOpen = false
+        contactProfileId = null
+        chatId = null
+        pendingChatHighlight = null
+        pendingGroupPolls = false
+        panel = false
+        groupCreating = false
+        editor = null
+        tab = 0
+        vault.launch {
+            val gid = runCatching {
+                val bySync = if (target.groupSyncKey.isNotBlank()) {
+                    store.groupBySyncKey(target.groupSyncKey)?.id
+                } else {
+                    null
+                }
+                bySync ?: target.groupId.takeIf { it > 0 && store.group(it) != null }
+            }.getOrNull() ?: 0L
+            val archived = if (gid > 0) runCatching { store.isGroupArchived(gid) }.getOrDefault(false) else false
+            withContext(Dispatchers.Main) {
+                if (gid > 0) {
+                    pendingGroupHighlight = target.messageId
+                    groupReadOnly = archived
+                    groupChatId = gid
+                } else {
+                    toast("没能打开这个群聊")
+                }
+            }
+        }
     }
 
     Column(Modifier.fillMaxSize()) {

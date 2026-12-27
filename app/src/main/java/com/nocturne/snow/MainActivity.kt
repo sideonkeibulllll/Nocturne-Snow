@@ -30,15 +30,26 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * 点击 AI 消息通知：记下目标私聊；是否直接进入由界面按当前醒着的身份判断，
-     * 不是接收者时只打开应用，绝不自动换身份。处理完清掉动作，避免重建时重复触发。
+     * 点击通知：AI 消息通知记下目标私聊；被@提醒记下目标群聊与消息。
+     * 是否直接进入由界面按当前醒着的身份判断，不是接收者时只打开身份面板，
+     * 绝不自动换身份。处理完清掉动作与 extras，避免重建时重复触发。
      */
     private fun handleNotificationIntent(intent: Intent?, vault: Vault) {
-        val target = NotificationHelper.openAiChatTarget(intent) ?: return
+        val aiTarget = NotificationHelper.openAiChatTarget(intent)
+        if (aiTarget != null) {
+            intent?.action = Intent.ACTION_MAIN
+            intent?.removeExtra(NotificationHelper.EXTRA_HUMAN_MEMBER_ID)
+            intent?.removeExtra(NotificationHelper.EXTRA_AI_MEMBER_ID)
+            vault.requestOpenAiChat(aiTarget.first, aiTarget.second)
+            return
+        }
+        val mentionTarget = NotificationHelper.openMentionTarget(intent) ?: return
         intent?.action = Intent.ACTION_MAIN
-        intent?.removeExtra(NotificationHelper.EXTRA_HUMAN_MEMBER_ID)
-        intent?.removeExtra(NotificationHelper.EXTRA_AI_MEMBER_ID)
-        vault.requestOpenAiChat(target.first, target.second)
+        intent?.removeExtra(NotificationHelper.EXTRA_MENTION_TARGET_MEMBER_ID)
+        intent?.removeExtra(NotificationHelper.EXTRA_MENTION_GROUP_SYNC_KEY)
+        intent?.removeExtra(NotificationHelper.EXTRA_MENTION_GROUP_ID)
+        intent?.removeExtra(NotificationHelper.EXTRA_MENTION_MESSAGE_ID)
+        vault.requestOpenMention(mentionTarget)
     }
 
     /**

@@ -19,6 +19,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,6 +40,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -70,6 +72,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -81,7 +88,10 @@ import com.nocturne.snow.data.Group
 import com.nocturne.snow.data.GroupMessage
 import com.nocturne.snow.data.Member
 import com.nocturne.snow.data.MemberStore
+import com.nocturne.snow.data.MentionCodec
+import com.nocturne.snow.data.MentionRules
 import com.nocturne.snow.data.Message
+import com.nocturne.snow.data.NotificationHelper
 import com.nocturne.snow.data.Sticker
 import com.nocturne.snow.data.Vault
 import com.nocturne.snow.media.VoicePlayer
@@ -230,7 +240,12 @@ fun GroupChatScreen(
     val polls by store.observeGroupPolls(groupId).collectAsStateWithLifecycle(initialValue = emptyList())
     val openPollCount = polls.count { !it.poll.closed }
 
-    var text by rememberSaveable(groupId) { mutableStateOf("") }
+    var input by rememberSaveable(groupId, stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
+    val text = input.text
+    var lastCursor by remember(groupId) { mutableStateOf<Int?>(null) }
+    var inputFocused by remember { mutableStateOf(false) }
+    // 进入群聊时抓到的未读 @我（本次停留期间保留悬浮条，直到点击或离开）
+    var mentionBanner by remember(groupId) { mutableStateOf<List<Long>?>(null) }
     var speakerId by rememberSaveable(groupId) { mutableStateOf<Long?>(null) }
     var speakerSheet by remember { mutableStateOf(false) }
     var manage by remember { mutableStateOf(false) }
@@ -264,6 +279,31 @@ fun GroupChatScreen(
     // 进入群聊（以及停留在群里收到新消息）时把未读清零；只读档案页同样清零
     LaunchedEffect(groupId, readOnly, messages.size) {
         store.markGroupRead(groupId)
+    }
+
+    // 进入群聊（非只读）：先记下未读 @我 用于本次悬浮条，再把它们标记为已读（列表标记随之清除）
+    LaunchedEffect(groupId, readOnly, me.id) {
+        if (readOnly) {
+            mentionBanner = null
+            return@LaunchedEffect
+        }
+        val unread = runCatching { store.unreadMentions(groupId) }.getOrDefault(emptyList())
+        if (unread.isNotEmpty()) {
+            mentionBanner = unread.map { it.id }
+            runCatching { store.markGroupMentionsRead(groupId) }
+        } else {
+            mentionBanner = null
+        }
+    }
+
+    // 打开群聊时清掉这个群给当前成员留下的被@提醒通知
+    val groupSyncKey = group?.syncKey.orEmpty()
+    LaunchedEffect(groupId, readOnly, me.id, groupSyncKey, group != null) {
+        if (!readOnly && group != null) {
+            runCatching {
+                NotificationHelper.cancelMention(context, NotificationHelper.mentionTag(me.id, groupSyncKey, groupId))
+            }
+        }
     }
 
     // 从「请离投票」流程进入：自动打开事项面板（只读档案页不打开）
@@ -330,17 +370,86 @@ fun GroupChatScreen(
     }
 
     fun sendText() {
-        val toSend = text.trim()
+        val toSend = input.text.trim()
         if (toSend.isEmpty()) return
         val asContact = speakerState.value
-        text = ""
+        input = TextFieldValue("")
+        lastCursor = 0
         scope.launch {
             val result = vault.sendGroup(groupId, asContact, Content.Text(toSend))
             if (result.isFailure) {
-                text = toSend
+                input = TextFieldValue(toSend, selection = TextRange(toSend.length))
+                lastCursor = toSend.length
                 toast("没有发出去，再试一次")
             }
         }
+    }
+
+    // 群聊 @：候选条列出群内除自己外的成员；输入框与气泡按已知名字高亮
+    val mentionCandidateNames = remember(members, departedIds) {
+        members.filter { it.id !in departedIds }
+            .map { it.name.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+    }
+    val mentionHighlightNames = remember(mentionCandidateNames, messages, me.name) {
+        val names = mutableListOf<String>()
+        names += mentionCandidateNames
+        messages.filter { it.senderContactId == GroupMessage.EXTERNAL_SENDER && it.senderName.isNotBlank() }
+            .forEach { names += it.senderName.trim() }
+        if (me.name.isNotBlank()) names += me.name.trim()
+        names.filter { it.isNotEmpty() }.distinct()
+    }
+    val mentionTransformation = remember(mentionHighlightNames, q.primary) {
+        VisualTransformation { textValue ->
+            val ranges = MentionRules.findMentionRanges(textValue.text, mentionHighlightNames)
+            if (ranges.isEmpty()) {
+                TransformedText(textValue, OffsetMapping.Identity)
+            } else {
+                TransformedText(
+                    mentionAnnotated(textValue.text, mentionHighlightNames, q.primary),
+                    OffsetMapping.Identity,
+                )
+            }
+        }
+    }
+    val mentionQuery = remember(input, inputFocused, voiceMode, stickerOpen) {
+        if (!inputFocused || voiceMode || stickerOpen || !input.selection.collapsed) {
+            null
+        } else {
+            MentionRules.activeQuery(input.text, input.selection.start)
+        }
+    }
+    val mentionCandidates = remember(mentionQuery, mentionCandidateNames) {
+        if (mentionQuery == null) {
+            emptyList()
+        } else {
+            MentionRules.filterCandidates(mentionCandidateNames, mentionQuery.query)
+        }
+    }
+
+    fun insertMention(name: String) {
+        if (readOnly || name.isBlank()) return
+        val raw = input.text
+        val cursor = lastCursor ?: raw.length
+        val result = MentionRules.insertMention(raw, cursor, name)
+        input = TextFieldValue(result.text, selection = TextRange(result.cursor))
+        lastCursor = result.cursor
+        voiceMode = false
+        stickerOpen = false
+        scope.launch {
+            delay(80)
+            runCatching { focusRequester.requestFocus() }
+            keyboard?.show()
+        }
+    }
+
+    fun pickMentionCandidate(name: String) {
+        val cursor = input.selection.start.coerceIn(0, input.text.length)
+        val result = MentionRules.applyCandidate(input.text, cursor, name)
+        if (!result.inserted) return
+        input = TextFieldValue(result.text, selection = TextRange(result.cursor))
+        lastCursor = result.cursor
     }
 
     fun finishTalk(cancel: Boolean) {
@@ -396,6 +505,17 @@ fun GroupChatScreen(
         if (highlightedId != null) {
             delay(1600)
             highlightedId = null
+        }
+    }
+
+    // 点「有人@我」悬浮条：跳到最早一条未读 @我 并短暂高亮
+    fun jumpToMention(id: Long) {
+        scope.launch {
+            val index = messages.asReversed().indexOfFirst { it.id == id }
+            if (index >= 0) {
+                listState.scrollToItem(index)
+                highlightedId = id
+            }
         }
     }
 
@@ -493,9 +613,13 @@ fun GroupChatScreen(
                         val showHeader = !message.fromMe && (newDay || previous?.senderKey() != message.senderKey())
                         Column {
                             if (newDay) DateChip(message.createdAt)
+                            val senderContact = message.senderContactId?.let { contactMap[it] }
+                            val canMentionSender = !readOnly && !message.fromMe &&
+                                !(senderContact != null && senderContact.id in departedIds) &&
+                                (senderContact?.name ?: message.senderName).isNotBlank()
                             GroupBubble(
                                 message = message,
-                                sender = message.senderContactId?.let { contactMap[it] },
+                                sender = senderContact,
                                 showHeader = showHeader,
                                 store = store,
                                 player = player,
@@ -509,6 +633,11 @@ fun GroupChatScreen(
                                 },
                                 onOpenImage = { viewer = it },
                                 onPlayError = { toast("这条语音放不出来") },
+                                onMention = if (canMentionSender) {
+                                    { name -> insertMention(name) }
+                                } else {
+                                    null
+                                },
                             )
                         }
                     }
@@ -530,6 +659,32 @@ fun GroupChatScreen(
                     .navigationBarsPadding()
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             ) {
+                mentionBanner?.takeIf { it.isNotEmpty() }?.let { ids ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 6.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(q.soft)
+                            .clickable {
+                                val target = ids.first()
+                                mentionBanner = null
+                                jumpToMention(target)
+                            }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(q.primary))
+                        Text(
+                            "有人@我（${ids.size}）",
+                            style = QType.label,
+                            color = q.primary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text("查看", style = QType.small, color = q.primary)
+                    }
+                }
                 AnimatedVisibility(visible = speaker != null) {
                     Row(
                         Modifier
@@ -542,6 +697,20 @@ fun GroupChatScreen(
                     ) {
                         Box(Modifier.size(6.dp).clip(CircleShape).background(q.primary))
                         Text("正在替 $speakerName 说话", style = QType.small, color = q.onContainer)
+                    }
+                }
+                if (mentionCandidates.isNotEmpty()) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 6.dp)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        mentionCandidates.forEach { name ->
+                            QChip(text = "@$name", onClick = { pickMentionCandidate(name) })
+                        }
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -637,12 +806,22 @@ fun GroupChatScreen(
                         }
                     } else {
                         QField(
-                            value = text,
-                            onValueChange = { text = it },
+                            value = input,
+                            onValueChange = { updated ->
+                                input = updated
+                                lastCursor = if (updated.selection.collapsed) {
+                                    updated.selection.start
+                                } else {
+                                    updated.selection.end
+                                }
+                            },
                             modifier = Modifier
                                 .weight(1f)
                                 .focusRequester(focusRequester)
-                                .onFocusChanged { if (it.isFocused && stickerOpen) stickerOpen = false },
+                                .onFocusChanged {
+                                    inputFocused = it.isFocused
+                                    if (it.isFocused && stickerOpen) stickerOpen = false
+                                },
                             placeholder = if (speaker != null) "以 $speakerName 的身份说话…" else "说点什么…",
                             leading = {
                                 QIconButton(
@@ -658,7 +837,10 @@ fun GroupChatScreen(
                                 {
                                     QIconButton(
                                         QIcons.close,
-                                        { text = "" },
+                                        {
+                                            input = TextFieldValue("")
+                                            lastCursor = 0
+                                        },
                                         contentDescription = "清空输入",
                                         size = 32.dp,
                                         iconSize = 16.dp,
@@ -668,6 +850,7 @@ fun GroupChatScreen(
                             } else {
                                 null
                             },
+                            visualTransformation = mentionTransformation,
                         )
                     }
 
@@ -1117,6 +1300,7 @@ private fun GroupBubble(
     onRetry: () -> Unit,
     onOpenImage: (File) -> Unit,
     onPlayError: () -> Unit,
+    onMention: ((String) -> Unit)? = null,
 ) {
     val q = LocalQ.current
     val fromMe = message.fromMe
@@ -1125,6 +1309,7 @@ private fun GroupBubble(
     val tint = sender?.tint ?: message.senderTint.ifBlank { "songyan" }
     // 发送人头像：命中通讯录联系人用其自定义头像；外部/已离开成员只有名字与色快照，回退首字
     val avatar = sender?.avatar.orEmpty()
+    val mentionNames = remember(message.mentions) { MentionCodec.names(message.mentions) }
     val bubbleColor = if (fromMe) q.primary else q.surfaceLow
     val textColor = if (fromMe) q.onPrimary else q.ink
     val isSticker = message.kind == Message.KIND_STICKER
@@ -1158,7 +1343,13 @@ private fun GroupBubble(
     ) {
         if (!fromMe) {
             if (showHeader) {
-                Avatar(name, tint, 32.dp, avatar = avatar)
+                Avatar(
+                    name,
+                    tint,
+                    32.dp,
+                    modifier = if (onMention != null) Modifier.mentionLongPress { onMention(name) } else Modifier,
+                    avatar = avatar,
+                )
             } else {
                 Spacer(Modifier.width(32.dp))
             }
@@ -1166,12 +1357,20 @@ private fun GroupBubble(
         }
         Column(horizontalAlignment = if (fromMe) Alignment.End else Alignment.Start) {
             if (!fromMe && showHeader) {
-                Text(
-                    name,
-                    style = QType.label,
-                    color = q.inkSoft,
-                    modifier = Modifier.padding(start = 4.dp, bottom = 3.dp),
-                )
+                Row(
+                    Modifier.padding(start = 4.dp, bottom = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Text(
+                        name,
+                        style = QType.label,
+                        color = q.inkSoft,
+                    )
+                    if (message.mentionMe) QTag("@你")
+                }
+            } else if (!fromMe && message.mentionMe) {
+                QTag("@你", modifier = Modifier.padding(start = 4.dp, bottom = 3.dp))
             }
             Column(
                 Modifier
@@ -1197,12 +1396,15 @@ private fun GroupBubble(
                         store = store,
                         tick = stickerTick,
                     )
-                    else -> Text(
-                        message.text,
-                        style = QType.body,
-                        color = textColor,
-                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
-                    )
+                    else -> {
+                        val mentionColor = if (fromMe) q.onPrimary else q.primary
+                        Text(
+                            mentionAnnotated(message.text, mentionNames, mentionColor),
+                            style = QType.body,
+                            color = textColor,
+                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
+                        )
+                    }
                 }
             }
             Row(

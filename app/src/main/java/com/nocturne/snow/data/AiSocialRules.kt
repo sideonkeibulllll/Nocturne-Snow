@@ -481,4 +481,12 @@ object NotificationRules {
         if (clean.length <= max) return clean
         return clean.take((max - 1).coerceAtLeast(0)).trimEnd() + "…"
     }
+
+    /** 被@提醒的标题：「天喵 在「全员群」@了你」；同一群同一人累计多条时带上条数。 */
+    fun mentionTitle(senderName: String, groupName: String, count: Int = 1): String {
+        val sender = senderName.trim().ifEmpty { "有人" }
+        val group = groupName.trim().ifEmpty { "群聊" }
+        val base = "$sender 在「$group」@了你"
+        return if (count > 1) "$base（$count 条）" else base
+    }
 }

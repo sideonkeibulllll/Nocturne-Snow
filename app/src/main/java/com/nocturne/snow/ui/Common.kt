@@ -16,6 +16,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -51,6 +52,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,17 +63,24 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.nocturne.snow.data.MentionRules
 import com.nocturne.snow.media.ImageStore
 import com.nocturne.snow.theme.ACCENTS
 import com.nocturne.snow.theme.Accent
@@ -460,11 +469,6 @@ fun QField(
     val q = LocalQ.current
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val border by androidx.compose.animation.animateColorAsState(
-        if (focused) q.primary else q.line,
-        tween(180, easing = QEase.standard),
-        label = "fieldBorder",
-    )
     BasicTextField(
         value = value,
         onValueChange = onValueChange,
@@ -477,26 +481,116 @@ fun QField(
         interactionSource = interaction,
         cursorBrush = SolidColor(q.primary),
         decorationBox = { inner ->
-            Row(
-                Modifier
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(q.surfaceLow)
-                    .border(if (focused) 1.5.dp else 1.dp, border, RoundedCornerShape(16.dp))
-                    .heightIn(min = 48.dp)
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                leading?.invoke()
-                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                    if (value.isEmpty()) Text(placeholder, style = QType.body, color = q.inkFaint)
-                    inner()
-                }
-                trailing?.invoke()
-            }
+            QFieldFrame(
+                focused = focused,
+                empty = value.isEmpty(),
+                placeholder = placeholder,
+                leading = leading,
+                trailing = trailing,
+                inner = inner,
+            )
         },
     )
 }
+
+/** 带光标/选区与自定义 visualTransformation 的青岚输入框（聊天输入栏的 @ 高亮与光标处插入用）。 */
+@Composable
+fun QField(
+    value: TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit,
+    modifier: Modifier = Modifier,
+    placeholder: String = "",
+    singleLine: Boolean = true,
+    maxLines: Int = 1,
+    keyboardType: KeyboardType = KeyboardType.Text,
+    leading: (@Composable () -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null,
+    visualTransformation: VisualTransformation = VisualTransformation.None,
+) {
+    val q = LocalQ.current
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = modifier,
+        textStyle = QType.body.copy(color = q.ink),
+        singleLine = singleLine,
+        maxLines = if (singleLine) 1 else maxLines,
+        keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+        visualTransformation = visualTransformation,
+        interactionSource = interaction,
+        cursorBrush = SolidColor(q.primary),
+        decorationBox = { inner ->
+            QFieldFrame(
+                focused = focused,
+                empty = value.text.isEmpty(),
+                placeholder = placeholder,
+                leading = leading,
+                trailing = trailing,
+                inner = inner,
+            )
+        },
+    )
+}
+
+@Composable
+private fun QFieldFrame(
+    focused: Boolean,
+    empty: Boolean,
+    placeholder: String,
+    leading: (@Composable () -> Unit)?,
+    trailing: (@Composable () -> Unit)?,
+    inner: @Composable () -> Unit,
+) {
+    val q = LocalQ.current
+    val border by androidx.compose.animation.animateColorAsState(
+        if (focused) q.primary else q.line,
+        tween(180, easing = QEase.standard),
+        label = "fieldBorder",
+    )
+    Row(
+        Modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(q.surfaceLow)
+            .border(if (focused) 1.5.dp else 1.dp, border, RoundedCornerShape(16.dp))
+            .heightIn(min = 48.dp)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        leading?.invoke()
+        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+            if (empty) Text(placeholder, style = QType.body, color = q.inkFaint)
+            inner()
+        }
+        trailing?.invoke()
+    }
+}
+
+/** 长按约 0.4～0.5 秒：触发一次轻震动并回调（不弹二次菜单）。 */
+@Composable
+fun Modifier.mentionLongPress(onLongPress: () -> Unit): Modifier {
+    val haptics = LocalHapticFeedback.current
+    val current by rememberUpdatedState(onLongPress)
+    return pointerInput(Unit) {
+        detectTapGestures(
+            onLongPress = {
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                current()
+            },
+        )
+    }
+}
+
+/** 把文本里的「@名字」用强调色加粗，其余保持原样。 */
+fun mentionAnnotated(text: String, names: List<String>, color: Color): AnnotatedString =
+    buildAnnotatedString {
+        append(text)
+        MentionRules.findMentionRanges(text, names).forEach { range ->
+            addStyle(SpanStyle(color = color, fontWeight = FontWeight.SemiBold), range.first, range.last + 1)
+        }
+    }
 
 @Composable
 fun SectionTitle(text: String, modifier: Modifier = Modifier) {
