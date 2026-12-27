@@ -1,6 +1,13 @@
 package com.nocturne.snow.ui
 
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,6 +32,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -36,8 +44,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nocturne.snow.data.Member
+import com.nocturne.snow.data.NotificationHelper
 import com.nocturne.snow.data.Vault
 import com.nocturne.snow.theme.ACCENTS
 import com.nocturne.snow.theme.Accent
@@ -87,6 +99,31 @@ fun SettingsScreen(
     var passwordDraft by remember { mutableStateOf("") }
     var passwordSaving by remember { mutableStateOf(false) }
     var confirmKept by remember { mutableStateOf(false) }
+
+    // 通知开关与系统通知权限状态（所有身份通用）
+    val notifyMention by vault.notifyMentionEnabled.collectAsStateWithLifecycle()
+    val notifyAi by vault.notifyAiMessageEnabled.collectAsStateWithLifecycle()
+    var notifGranted by remember { mutableStateOf(NotificationHelper.hasPermission(context)) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                notifGranted = NotificationHelper.hasPermission(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        notifGranted = NotificationHelper.hasPermission(context)
+        if (!granted) toast("没有拿到通知权限，可以稍后在系统设置里开启")
+    }
+    fun maybeRequestNotifPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notifGranted && vault.shouldRequestNotificationPermission()) {
+            vault.markNotificationPermissionAsked()
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 
     BackHandler(enabled = !renaming) { onBack() }
 
@@ -212,6 +249,75 @@ fun SettingsScreen(
                             style = QType.sub,
                             color = q.ink,
                             maxLines = 1,
+                        )
+                    }
+                }
+
+                // 通知：所有身份通用，开关真实持久化并生效
+                SectionTitle("通知", Modifier.padding(horizontal = 4.dp))
+                Panel(Modifier.padding(horizontal = 20.dp), padding = 16.dp) {
+                    SwitchRow(
+                        "被@时发送系统通知",
+                        "群聊里有人 @ 你时发系统通知；@AI 只触发 AI 回复，不发通知。默认开。",
+                        notifyMention,
+                    ) { checked ->
+                        vault.setNotifyMention(checked)
+                        if (checked) maybeRequestNotifPermission()
+                    }
+                    DividerLine()
+                    SwitchRow(
+                        "后台收到 AI 消息时发送系统通知",
+                        "应用不在前台时，AI 的私聊回复、主动消息与定时消息发系统通知；前台只更新界面与未读。默认开。",
+                        notifyAi,
+                    ) { checked ->
+                        vault.setNotifyAiMessage(checked)
+                        if (checked) maybeRequestNotifPermission()
+                    }
+                    DividerLine(Modifier.padding(vertical = 10.dp))
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("系统通知权限", style = QType.label, color = q.inkSoft)
+                            Row(
+                                Modifier.padding(top = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    if (notifGranted) "已授权" else "未授权",
+                                    style = QType.sub,
+                                    color = if (notifGranted) q.success else q.error,
+                                )
+                                if (!notifGranted) QTag("需要开启", color = q.inkSoft)
+                            }
+                        }
+                        if (!notifGranted) {
+                            QButton(
+                                "去系统设置",
+                                {
+                                    runCatching {
+                                        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                                .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                        } else {
+                                            Intent(
+                                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                Uri.parse("package:${context.packageName}"),
+                                            )
+                                        }
+                                        context.startActivity(intent)
+                                    }.onFailure { toast("没能打开系统设置") }
+                                },
+                                variant = BtnVariant.Tonal,
+                                size = BtnSize.Sm,
+                            )
+                        }
+                    }
+                    if (!notifGranted) {
+                        Text(
+                            "未授权时功能本身照常可用：@ 标记和 AI 回复都会正常出现，只是不会弹系统通知。可以到系统设置里为本应用打开通知。",
+                            style = QType.small,
+                            color = q.inkFaint,
+                            modifier = Modifier.padding(top = 8.dp),
                         )
                     }
                 }

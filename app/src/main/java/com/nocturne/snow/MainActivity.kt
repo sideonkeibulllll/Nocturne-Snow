@@ -7,6 +7,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.core.content.IntentCompat
+import com.nocturne.snow.data.NotificationHelper
 import com.nocturne.snow.data.Vault
 import com.nocturne.snow.ui.NocturneRoot
 
@@ -16,13 +17,28 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val vault = (application as NocturneApp).vault
         handleShareIntent(intent, vault)
+        handleNotificationIntent(intent, vault)
         setContent { NocturneRoot(vault) }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleShareIntent(intent, (application as NocturneApp).vault)
+        val vault = (application as NocturneApp).vault
+        handleShareIntent(intent, vault)
+        handleNotificationIntent(intent, vault)
+    }
+
+    /**
+     * 点击 AI 消息通知：记下目标私聊；是否直接进入由界面按当前醒着的身份判断，
+     * 不是接收者时只打开应用，绝不自动换身份。处理完清掉动作，避免重建时重复触发。
+     */
+    private fun handleNotificationIntent(intent: Intent?, vault: Vault) {
+        val target = NotificationHelper.openAiChatTarget(intent) ?: return
+        intent?.action = Intent.ACTION_MAIN
+        intent?.removeExtra(NotificationHelper.EXTRA_HUMAN_MEMBER_ID)
+        intent?.removeExtra(NotificationHelper.EXTRA_AI_MEMBER_ID)
+        vault.requestOpenAiChat(target.first, target.second)
     }
 
     /**

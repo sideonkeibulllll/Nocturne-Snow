@@ -100,6 +100,7 @@ class MemberStore(
 
     suspend fun contact(id: Long): Contact? = contacts.byId(id)
     suspend fun conversation(id: Long): Conversation? = conversations.byId(id)
+    suspend fun allConversations(): List<Conversation> = conversations.all()
     suspend fun unreadTotal(): Int = conversations.unreadTotal()
 
     /** 自己资料页的真实统计：只查这位成员自己的库，私聊与群聊都算在当前成员的世界里。 */
@@ -904,6 +905,7 @@ class MemberStore(
     fun observeGroupMessages(groupId: Long): Flow<List<GroupMessage>> = groups.observeMessages(groupId)
 
     suspend fun group(id: Long): Group? = groups.byId(id)
+    suspend fun isGroupArchived(groupId: Long): Boolean = groups.isArchived(groupId)
     suspend fun groupBySyncKey(syncKey: String): Group? = groups.bySyncKey(syncKey)
     suspend fun defaultGroup(): Group? = groups.bySyncKey(Group.DEFAULT_SYNC_KEY)
     suspend fun allGroups(): List<Group> = groups.all()
@@ -1022,6 +1024,7 @@ class MemberStore(
         content: Content,
         createdAt: Long,
         status: String = Message.STATUS_SENT,
+        unread: Boolean = false,
     ): GroupMessage {
         var insertedId = 0L
         db.withTransaction {
@@ -1045,8 +1048,15 @@ class MemberStore(
                 ),
             )
             val who = speakerLabel(senderContactId)
+            val archived = groups.isArchived(groupId)
             groups.byId(groupId)?.let {
-                groups.update(it.copy(lastText = "$who：${groupPreview(kind, text)}", lastAt = createdAt))
+                groups.update(
+                    it.copy(
+                        lastText = "$who：${groupPreview(kind, text)}",
+                        lastAt = createdAt,
+                        unread = it.unread + if (unread && !archived) 1 else 0,
+                    ),
+                )
             }
         }
         return groups.message(insertedId)!!

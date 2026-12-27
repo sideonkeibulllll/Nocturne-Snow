@@ -247,6 +247,234 @@ data class AiAffectionLog(
     val createdAt: Long,
 )
 
+/* ----------------------------------------------------------------------------
+ * 09-B：关系状态、定时消息、群聊主动状态
+ * ------------------------------------------------------------------------- */
+
+/**
+ * 每个 AI × 每位人类一份的运行时状态：记忆更新进度、表达学习进度、好感度每日计数与主动陪伴克制状态。
+ * 记忆本体在 ai_memories、好感度分数在 ai_affection，这里只放计数与节奏。
+ */
+@Entity(
+    tableName = "ai_relation_state",
+    primaryKeys = ["aiMemberId", "humanMemberId"],
+    indices = [Index("humanMemberId")],
+    foreignKeys = [
+        ForeignKey(entity = Member::class, parentColumns = ["id"], childColumns = ["aiMemberId"], onDelete = ForeignKey.CASCADE),
+        ForeignKey(entity = Member::class, parentColumns = ["id"], childColumns = ["humanMemberId"], onDelete = ForeignKey.CASCADE),
+    ],
+)
+data class AiRelationState(
+    val aiMemberId: Long,
+    val humanMemberId: Long,
+    /** 距上次整理记忆又聊了几轮。 */
+    val roundsSinceMemory: Int = 0,
+    val lastMemoryAt: Long = 0L,
+    /** 距上次学表达又收了几条人类消息。 */
+    val humanMessagesSinceLearn: Int = 0,
+    val lastExpressionId: Long = 0L,
+    /** 好感度每日计数：当天第一次聊天 / 当天聊满轮数 / 当天已回复主动 / 当天群聊被叫。 */
+    val lastFirstChatDay: String = "",
+    val roundDay: String = "",
+    val roundCount: Int = 0,
+    val lastCountedHumanMessageId: Long = 0L,
+    val proactiveReplyDay: String = "",
+    val groupCallDay: String = "",
+    /** 主动陪伴：上次发送、当天次数、连续未回、是否等待回复、冷却中的触发理由、已评估的时段、记忆里的约定。 */
+    val lastProactiveAt: Long = 0L,
+    val proactiveDay: String = "",
+    val proactiveTodayCount: Int = 0,
+    val unansweredStreak: Int = 0,
+    val awaitingReply: Boolean = false,
+    val recentTriggers: String = "",
+    val lastSlotKey: String = "",
+    val agreements: String = "",
+    val updatedAt: Long = 0L,
+)
+
+/** AI 的定时消息：到点由 AI 以自己口吻私聊发出，受「允许主动发消息」总开关控制。 */
+@Entity(
+    tableName = "ai_scheduled_messages",
+    indices = [Index("aiMemberId"), Index("humanMemberId")],
+    foreignKeys = [
+        ForeignKey(entity = Member::class, parentColumns = ["id"], childColumns = ["aiMemberId"], onDelete = ForeignKey.CASCADE),
+        ForeignKey(entity = Member::class, parentColumns = ["id"], childColumns = ["humanMemberId"], onDelete = ForeignKey.CASCADE),
+    ],
+)
+data class AiScheduledMessage(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val aiMemberId: Long,
+    val humanMemberId: Long,
+    /** HH:mm */
+    val time: String,
+    /** ONCE 仅一次 / DAILY 每天 */
+    val repeat: String = ScheduleRules.REPEAT_ONCE,
+    /** 可留空：留空由 AI 自由发挥；填了就是固定要说的话。 */
+    val content: String = "",
+    val enabled: Boolean = true,
+    /** ACTIVE / EXPIRED（仅一次的已发或超过 24h 过期）。 */
+    val status: String = ScheduleRules.STATUS_ACTIVE,
+    /** 仅一次：计划发送时间。 */
+    val fireAt: Long = 0L,
+    /** 每天重复：最近一次处理（发出或判定错过）的日期 yyyy-MM-dd。 */
+    val lastHandledDay: String = "",
+    /** 因醒着的是 AI 而暂缓的应发时间；0 表示没有暂缓。 */
+    val pendingDueAt: Long = 0L,
+    val lastFiredAt: Long = 0L,
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L,
+)
+
+/** 每个 AI 在每个群（按 syncKey）里的主动插话节奏：冷却与每日上限。 */
+@Entity(
+    tableName = "ai_group_state",
+    primaryKeys = ["aiMemberId", "groupSyncKey"],
+    indices = [Index("groupSyncKey")],
+    foreignKeys = [
+        ForeignKey(entity = Member::class, parentColumns = ["id"], childColumns = ["aiMemberId"], onDelete = ForeignKey.CASCADE),
+    ],
+)
+data class AiGroupState(
+    val aiMemberId: Long,
+    val groupSyncKey: String,
+    val lastProactiveAt: Long = 0L,
+    val day: String = "",
+    val todayCount: Int = 0,
+)
+
+@Dao
+interface AiMemoryDao {
+    @Query("SELECT * FROM ai_memories WHERE aiMemberId = :aiMemberId")
+    fun observeForAi(aiMemberId: Long): Flow<List<AiMemory>>
+
+    @Query("SELECT * FROM ai_memories WHERE aiMemberId = :aiMemberId AND humanMemberId = :humanMemberId LIMIT 1")
+    fun observeOne(aiMemberId: Long, humanMemberId: Long): Flow<AiMemory?>
+
+    @Query("SELECT * FROM ai_memories WHERE aiMemberId = :aiMemberId AND humanMemberId = :humanMemberId LIMIT 1")
+    suspend fun byKey(aiMemberId: Long, humanMemberId: Long): AiMemory?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(memory: AiMemory)
+
+    @Query("DELETE FROM ai_memories WHERE aiMemberId = :aiMemberId AND humanMemberId = :humanMemberId")
+    suspend fun deleteOne(aiMemberId: Long, humanMemberId: Long)
+
+    @Query("DELETE FROM ai_memories WHERE aiMemberId = :aiMemberId")
+    suspend fun deleteAllForAi(aiMemberId: Long)
+}
+
+@Dao
+interface AiExpressionDao {
+    @Query("SELECT * FROM ai_expressions WHERE aiMemberId = :aiMemberId ORDER BY createdAt DESC, id DESC")
+    fun observeForAi(aiMemberId: Long): Flow<List<AiExpression>>
+
+    @Query("SELECT * FROM ai_expressions WHERE aiMemberId = :aiMemberId AND humanMemberId = :humanMemberId ORDER BY id")
+    suspend fun allForPair(aiMemberId: Long, humanMemberId: Long): List<AiExpression>
+
+    @Query("SELECT COUNT(*) FROM ai_expressions WHERE aiMemberId = :aiMemberId AND humanMemberId = :humanMemberId")
+    suspend fun countForPair(aiMemberId: Long, humanMemberId: Long): Int
+
+    @Insert
+    suspend fun insert(expression: AiExpression): Long
+
+    @Query("DELETE FROM ai_expressions WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM ai_expressions WHERE aiMemberId = :aiMemberId AND humanMemberId = :humanMemberId")
+    suspend fun deleteAllForPair(aiMemberId: Long, humanMemberId: Long)
+}
+
+@Dao
+interface AiAffectionDao {
+    @Query("SELECT * FROM ai_affection WHERE aiMemberId = :aiMemberId")
+    fun observeForAi(aiMemberId: Long): Flow<List<AiAffection>>
+
+    @Query("SELECT * FROM ai_affection WHERE aiMemberId = :aiMemberId AND humanMemberId = :humanMemberId LIMIT 1")
+    fun observeOne(aiMemberId: Long, humanMemberId: Long): Flow<AiAffection?>
+
+    @Query("SELECT * FROM ai_affection WHERE aiMemberId = :aiMemberId AND humanMemberId = :humanMemberId LIMIT 1")
+    suspend fun byKey(aiMemberId: Long, humanMemberId: Long): AiAffection?
+
+    @Query("SELECT * FROM ai_affection")
+    suspend fun all(): List<AiAffection>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(affection: AiAffection)
+
+    @Query("DELETE FROM ai_affection WHERE aiMemberId = :aiMemberId AND humanMemberId = :humanMemberId")
+    suspend fun deleteOne(aiMemberId: Long, humanMemberId: Long)
+
+    @Query("DELETE FROM ai_affection_logs WHERE aiMemberId = :aiMemberId AND humanMemberId = :humanMemberId")
+    suspend fun deleteLogs(aiMemberId: Long, humanMemberId: Long)
+
+    @Insert
+    suspend fun insertLog(log: AiAffectionLog): Long
+
+    @Query(
+        "SELECT * FROM ai_affection_logs WHERE aiMemberId = :aiMemberId AND humanMemberId = :humanMemberId " +
+            "ORDER BY createdAt DESC, id DESC LIMIT :limit",
+    )
+    fun observeLogs(aiMemberId: Long, humanMemberId: Long, limit: Int = 20): Flow<List<AiAffectionLog>>
+
+    @Query(
+        "DELETE FROM ai_affection_logs WHERE aiMemberId = :aiMemberId AND humanMemberId = :humanMemberId AND id NOT IN (" +
+            "SELECT id FROM ai_affection_logs WHERE aiMemberId = :aiMemberId AND humanMemberId = :humanMemberId " +
+            "ORDER BY createdAt DESC, id DESC LIMIT :keep)",
+    )
+    suspend fun pruneLogs(aiMemberId: Long, humanMemberId: Long, keep: Int = 20)
+}
+
+@Dao
+interface AiRelationStateDao {
+    @Query("SELECT * FROM ai_relation_state WHERE aiMemberId = :aiMemberId AND humanMemberId = :humanMemberId LIMIT 1")
+    suspend fun byKey(aiMemberId: Long, humanMemberId: Long): AiRelationState?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(state: AiRelationState)
+
+    @Query("SELECT * FROM ai_relation_state WHERE aiMemberId = :aiMemberId")
+    suspend fun allForAi(aiMemberId: Long): List<AiRelationState>
+}
+
+@Dao
+interface AiScheduledMessageDao {
+    @Query("SELECT * FROM ai_scheduled_messages WHERE aiMemberId = :aiMemberId ORDER BY time, id")
+    fun observeForAi(aiMemberId: Long): Flow<List<AiScheduledMessage>>
+
+    @Query("SELECT * FROM ai_scheduled_messages WHERE aiMemberId = :aiMemberId ORDER BY time, id")
+    suspend fun allForAi(aiMemberId: Long): List<AiScheduledMessage>
+
+    @Query("SELECT * FROM ai_scheduled_messages WHERE enabled = 1 AND status = 'ACTIVE' ORDER BY id")
+    suspend fun allEnabled(): List<AiScheduledMessage>
+
+    @Query("SELECT * FROM ai_scheduled_messages WHERE id = :id")
+    suspend fun byId(id: Long): AiScheduledMessage?
+
+    @Insert
+    suspend fun insert(row: AiScheduledMessage): Long
+
+    @Update
+    suspend fun update(row: AiScheduledMessage)
+
+    @Query("DELETE FROM ai_scheduled_messages WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM ai_scheduled_messages WHERE aiMemberId = :memberId OR humanMemberId = :memberId")
+    suspend fun deleteForMember(memberId: Long)
+}
+
+@Dao
+interface AiGroupStateDao {
+    @Query("SELECT * FROM ai_group_state WHERE aiMemberId = :aiMemberId AND groupSyncKey = :syncKey LIMIT 1")
+    suspend fun byKey(aiMemberId: Long, syncKey: String): AiGroupState?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(state: AiGroupState)
+
+    @Query("DELETE FROM ai_group_state WHERE aiMemberId = :memberId")
+    suspend fun deleteForMember(memberId: Long)
+}
+
 @Dao
 interface AiServiceDao {
     @Query("SELECT * FROM ai_services ORDER BY builtin DESC, createdAt, id")
@@ -363,4 +591,13 @@ interface AiExtrasDao {
 
     @Query("DELETE FROM ai_affection_logs WHERE aiMemberId = :memberId OR humanMemberId = :memberId")
     suspend fun deleteAffectionLogsForMember(memberId: Long)
+
+    @Query("DELETE FROM ai_relation_state WHERE aiMemberId = :memberId OR humanMemberId = :memberId")
+    suspend fun deleteRelationStatesForMember(memberId: Long)
+
+    @Query("DELETE FROM ai_scheduled_messages WHERE aiMemberId = :memberId OR humanMemberId = :memberId")
+    suspend fun deleteScheduledForMember(memberId: Long)
+
+    @Query("DELETE FROM ai_group_state WHERE aiMemberId = :memberId")
+    suspend fun deleteGroupStatesForMember(memberId: Long)
 }

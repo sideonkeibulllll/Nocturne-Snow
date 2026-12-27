@@ -227,6 +227,20 @@ fun ContactProfileScreen(
     val personaSummary = aiProfile?.persona?.trim().orEmpty().ifBlank {
         com.nocturne.snow.data.AiDefaults.defaultPersonaFor(peerMember?.name ?: c.name)
     }
+    // 人类视角看 AI 联系人：只读取当前这位人类与这位 AI 之间的关系
+    val affection by remember(peerMember?.id, vault, store.memberId) {
+        if (vault != null && isAi && peerMember != null) {
+            vault.ai.observeAffection(peerMember.id, store.memberId)
+        } else {
+            kotlinx.coroutines.flow.flowOf(null)
+        }
+    }.collectAsStateWithLifecycle(initialValue = null)
+    LaunchedEffect(peerMember?.id, isAi) {
+        val aiId = peerMember?.id
+        if (vault != null && isAi && aiId != null) {
+            vault.launch { vault.ai.applyDecay(aiId, store.memberId) }
+        }
+    }
 
     Column(
         Modifier
@@ -300,10 +314,17 @@ fun ContactProfileScreen(
             }
             SectionTitle("与 TA 的关系", Modifier.padding(horizontal = 4.dp))
             Panel(Modifier.padding(horizontal = 20.dp), padding = 16.dp) {
+                val score = affection?.score ?: com.nocturne.snow.data.AffectionRules.INITIAL_SCORE
                 Text(
-                    "好感度与关系记录会在下一段接入，每位人类成员独立计算，初始为 30（初识）。",
+                    com.nocturne.snow.data.AffectionRules.relationText(score),
+                    style = QType.h3,
+                    color = q.ink,
+                )
+                Text(
+                    "每位人类成员独立计算，初始 30（初识）；聊天、回复 TA 的主动消息、群聊里叫到 TA 都会慢慢变化。",
                     style = QType.small,
-                    color = q.inkSoft,
+                    color = q.inkFaint,
+                    modifier = Modifier.padding(top = 8.dp),
                 )
             }
         }

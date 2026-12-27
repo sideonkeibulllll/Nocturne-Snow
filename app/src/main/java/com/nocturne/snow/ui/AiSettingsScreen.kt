@@ -14,12 +14,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -35,12 +38,20 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nocturne.snow.data.AffectionRules
+import com.nocturne.snow.data.AiAffectionLog
 import com.nocturne.snow.data.AiDefaults
 import com.nocturne.snow.data.AiException
+import com.nocturne.snow.data.AiExpression
 import com.nocturne.snow.data.AiProfile
 import com.nocturne.snow.data.AiRules
+import com.nocturne.snow.data.AiScheduledMessage
 import com.nocturne.snow.data.AiService
+import com.nocturne.snow.data.ExpressionRules
+import com.nocturne.snow.data.GroupRules
+import com.nocturne.snow.data.MemoryRules
 import com.nocturne.snow.data.Member
+import com.nocturne.snow.data.ScheduleRules
 import com.nocturne.snow.data.Vault
 import com.nocturne.snow.theme.LocalQ
 import com.nocturne.snow.theme.QIcons
@@ -49,9 +60,10 @@ import kotlinx.coroutines.launch
 
 private data class TestOutcome(val ok: Boolean, val message: String)
 private data class ServiceTestState(val testing: Boolean = false, val outcome: TestOutcome? = null)
+private data class ScheduledEditRequest(val existing: AiScheduledMessage?)
 
 /**
- * AI 设置全屏页：模型服务、人设与说话方式，以及记忆 / 主动陪伴 / 关系与好感度的入口骨架。
+ * AI 设置全屏页：模型服务、人设与说话方式（含表达库）、记忆、主动陪伴（含定时消息）、关系与好感度。
  * 从 AI 身份的「我」页或设置页滑入；返回键回到上一层。
  */
 @Composable
@@ -67,6 +79,16 @@ fun AiSettingsScreen(
     val profile by remember(member.id) { vault.ai.observeProfile(member.id) }
         .collectAsStateWithLifecycle(initialValue = null)
     val p = profile ?: AiProfile(memberId = member.id, persona = AiDefaults.defaultPersonaFor(member.name))
+    val allMembers by vault.members.collectAsStateWithLifecycle(initialValue = emptyList())
+    val humans = remember(allMembers, member.id) {
+        allMembers.filter { !it.isAi && it.id != member.id }.sortedWith(compareBy({ it.createdAt }, { it.id }))
+    }
+    val memories by remember(member.id) { vault.ai.observeMemories(member.id) }
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val expressions by remember(member.id) { vault.ai.observeExpressions(member.id) }
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val scheduled by remember(member.id) { vault.ai.observeScheduled(member.id) }
+        .collectAsStateWithLifecycle(initialValue = emptyList())
 
     var creatingService by remember { mutableStateOf(false) }
     var editingService by remember { mutableStateOf<AiService?>(null) }
@@ -77,6 +99,18 @@ fun AiSettingsScreen(
     var modelDraft by remember { mutableStateOf(p.modelOverride) }
     var startDraft by remember { mutableStateOf(p.activeStart) }
     var endDraft by remember { mutableStateOf(p.activeEnd) }
+
+    // 记忆 / 表达 / 主动陪伴 / 关系 的弹层与确认
+    var memoryDetail by remember { mutableStateOf<Member?>(null) }
+    var confirmClearMemory by remember { mutableStateOf<Member?>(null) }
+    var confirmClearAllMemories by remember { mutableStateOf(false) }
+    var expressionAdding by remember { mutableStateOf(false) }
+    var confirmDeleteExpression by remember { mutableStateOf<AiExpression?>(null) }
+    var proactiveTargetSheet by remember { mutableStateOf(false) }
+    var proactiveSending by remember { mutableStateOf(false) }
+    var scheduledEditor by remember { mutableStateOf<ScheduledEditRequest?>(null) }
+    var confirmDeleteScheduled by remember { mutableStateOf<AiScheduledMessage?>(null) }
+    var confirmResetAffection by remember { mutableStateOf<Member?>(null) }
 
     LaunchedEffect(member.id) { runCatching { vault.ai.ensureProfile(member.id) } }
     LaunchedEffect(p.aliases) { aliasesDraft = p.aliases }
@@ -97,6 +131,22 @@ fun AiSettingsScreen(
         }
     }
 
+    fun sendProactiveTest(human: Member) {
+        if (proactiveSending) return
+        proactiveSending = true
+        proactiveTargetSheet = false
+        scope.launch {
+            val result = runCatching { vault.ai.sendTestProactive(member.id, human.id) }
+                .getOrElse { Result.failure(it) }
+            proactiveSending = false
+            if (result.isSuccess) {
+                toast("已给「${human.name}」发出一条主动消息")
+            } else {
+                toast("没发出去：${result.exceptionOrNull()?.message ?: "请检查模型服务配置"}")
+            }
+        }
+    }
+
     val defaultService = services.firstOrNull { it.isDefault } ?: services.firstOrNull()
     val effectiveService = if (p.useCustomService && p.serviceId != null) {
         services.firstOrNull { it.id == p.serviceId } ?: defaultService
@@ -105,6 +155,8 @@ fun AiSettingsScreen(
     }
     val effectiveModel = if (p.useCustomService && p.modelOverride.isNotBlank()) p.modelOverride else effectiveService?.model.orEmpty()
     val personaSummary = p.persona.trim().ifBlank { AiDefaults.defaultPersonaFor(member.name) }
+    val humanNames = remember(humans) { humans.associate { it.id to it.name } }
+    val memoryCount = memories.count { it.profile.isNotBlank() || it.summary.isNotBlank() }
 
     Box(Modifier.fillMaxSize().background(q.bg)) {
         Column(
@@ -121,7 +173,7 @@ fun AiSettingsScreen(
                 Column(Modifier.padding(start = 4.dp).weight(1f)) {
                     Text("AI 设置", style = QType.h2, color = q.ink)
                     Text(
-                        "为「${member.name}」配置模型、人设与说话方式",
+                        "为「${member.name}」配置模型、人设、记忆、主动陪伴与关系",
                         style = QType.small,
                         color = q.inkFaint,
                         maxLines = 1,
@@ -328,33 +380,112 @@ fun AiSettingsScreen(
                     ) { checked -> update({ it.copy(quoteReply = checked) }) }
                     SwitchRow(
                         "群聊主动插话",
-                        "开启后会在群聊里克制地偶尔插一句（群聊 AI 行为会在后续补全）。默认关。",
+                        "开启后会在群聊里克制地偶尔插一句：同一个群至少间隔 ${GroupRules.PROACTIVE_COOLDOWN_MS / 60_000} 分钟、" +
+                            "每个群每天最多 ${GroupRules.PROACTIVE_DAILY_LIMIT} 次，且只在活跃时段内；默认关，关掉后只被叫才回。",
                         p.groupProactive,
                     ) { checked -> update({ it.copy(groupProactive = checked) }) }
                     SwitchRow(
                         "自动学习表达",
-                        "从和这个人的聊天里学习口癖（表达学习会在后续补全）。默认开。",
+                        "从和每位人类的聊天里自动学习口癖：约每 ${ExpressionRules.LEARN_EVERY_MESSAGES} 条人类消息学一次，" +
+                            "每次最多新增 ${ExpressionRules.MAX_NEW_PER_LEARN} 条，失败静默；默认开。",
                         p.learnExpressions,
                     ) { checked -> update({ it.copy(learnExpressions = checked) }) }
+                    DividerLine(Modifier.padding(vertical = 12.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("表达库", style = QType.label, color = q.inkSoft, modifier = Modifier.weight(1f))
+                        QTag("${expressions.size} 条", color = q.inkSoft)
+                    }
+                    Text(
+                        "按「这个 AI × 每位人类」分开，每轮最多挑一条自然融入，不连续两轮用同一条。",
+                        style = QType.small,
+                        color = q.inkFaint,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                    if (expressions.isEmpty()) {
+                        Text(
+                            "还没有学到的表达，可以手动添加一条。",
+                            style = QType.small,
+                            color = q.inkFaint,
+                            modifier = Modifier.padding(top = 8.dp),
+                        )
+                    } else {
+                        expressions.forEach { expression ->
+                            Row(
+                                Modifier.fillMaxWidth().padding(top = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        QTag(humanNames[expression.humanMemberId] ?: "已离开的成员", color = q.inkSoft)
+                                        if (expression.source == AiExpression.SOURCE_MANUAL) QTag("手动", color = q.primary)
+                                    }
+                                    Text(
+                                        "当${expression.situation}时，可以${expression.expression}",
+                                        style = QType.small,
+                                        color = q.ink,
+                                        modifier = Modifier.padding(top = 3.dp),
+                                    )
+                                }
+                                QIconButton(
+                                    QIcons.close,
+                                    { confirmDeleteExpression = expression },
+                                    contentDescription = "删除这条表达",
+                                    size = 34.dp,
+                                    iconSize = 15.dp,
+                                    tint = q.error,
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    QButton(
+                        "手动添加表达",
+                        { expressionAdding = true },
+                        variant = BtnVariant.Tonal,
+                        size = BtnSize.Sm,
+                        icon = QIcons.plus,
+                        enabled = humans.isNotEmpty(),
+                    )
                 }
 
-                /* ---------------- 记忆（入口骨架） ---------------- */
+                /* ---------------- 记忆 ---------------- */
                 SectionTitle("记忆", Modifier.padding(horizontal = 4.dp))
                 Panel(Modifier.padding(horizontal = 20.dp), padding = 16.dp) {
                     SwitchRow(
                         "自动记住聊天内容",
-                        "关闭后不再后台更新，已有记忆保留。",
+                        "大约每 10 轮对话或离开聊天页 / 退到后台时，静默更新画像与共同记忆摘要；关闭后不再后台更新，已有记忆保留。默认开。",
                         p.autoMemory,
                     ) { checked -> update({ it.copy(autoMemory = checked) }) }
+                    DividerLine(Modifier.padding(vertical = 10.dp))
                     Text(
-                        "每位人类成员的画像与共同记忆会在下一段接入，按 AI × 人类互相隔离。",
+                        "每位人类成员一份，按「这个 AI × 这位人类」严格隔离，只注入当前对话的这位人类。",
                         style = QType.small,
                         color = q.inkFaint,
-                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                    if (humans.isEmpty()) {
+                        Text(
+                            "这里还没有人类成员。",
+                            style = QType.small,
+                            color = q.inkFaint,
+                            modifier = Modifier.padding(top = 10.dp),
+                        )
+                    } else {
+                        humans.forEach { human ->
+                            MemoryRow(vault, member.id, human, onClick = { memoryDetail = human })
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    QButton(
+                        "清空全部记忆",
+                        { confirmClearAllMemories = true },
+                        variant = BtnVariant.Outlined,
+                        size = BtnSize.Sm,
+                        enabled = memoryCount > 0,
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
 
-                /* ---------------- 主动陪伴（入口骨架 + 活跃时段） ---------------- */
+                /* ---------------- 主动陪伴 ---------------- */
                 SectionTitle("主动陪伴", Modifier.padding(horizontal = 4.dp))
                 Panel(Modifier.padding(horizontal = 20.dp), padding = 16.dp) {
                     SwitchRow(
@@ -370,6 +501,13 @@ fun AiSettingsScreen(
                         listOf("低", "中", "高"),
                         levels.indexOf(p.proactiveLevel).coerceAtLeast(0),
                         onSelect = { index -> update({ it.copy(proactiveLevel = levels[index]) }) },
+                    )
+                    Text(
+                        "低：每天最多 1 次、间隔至少 8 小时；中：每天最多 2 次、间隔至少 4 小时；高：每天最多 4 次、间隔至少 2 小时。" +
+                            "连续 2 次主动都没被回，下一次间隔翻倍退避（最长 24 小时），人类一回复立刻重置。",
+                        style = QType.small,
+                        color = q.inkFaint,
+                        modifier = Modifier.padding(top = 8.dp),
                     )
                     DividerLine(Modifier.padding(vertical = 12.dp))
                     Text("活跃时段", style = QType.label, color = q.inkSoft)
@@ -406,20 +544,107 @@ fun AiSettingsScreen(
                         color = q.inkFaint,
                         modifier = Modifier.padding(top = 8.dp),
                     )
-                    InfoBanner(
-                        "主动消息、定时消息与「立即试发」会在下一段接入。",
-                        Modifier.fillMaxWidth().padding(top = 10.dp),
+                    DividerLine(Modifier.padding(vertical = 12.dp))
+                    QButton(
+                        if (proactiveSending) "正在发送…" else "立即试发一条主动消息",
+                        {
+                            if (proactiveSending) return@QButton
+                            when {
+                                humans.isEmpty() -> toast("还没有人类成员可以发送")
+                                humans.size == 1 -> sendProactiveTest(humans.first())
+                                else -> proactiveTargetSheet = true
+                            }
+                        },
+                        variant = BtnVariant.Tonal,
+                        icon = QIcons.send,
+                        enabled = !proactiveSending,
+                        modifier = Modifier.fillMaxWidth(),
                     )
+                    Text(
+                        "真实走完整链路：AI 生成 1～2 条简短消息，按拟人节奏写进双方会话；人类世界计未读，正开着聊天页则显示正在输入且不计未读。",
+                        style = QType.small,
+                        color = q.inkFaint,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+
+                    DividerLine(Modifier.padding(vertical = 12.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("定时消息", style = QType.label, color = q.inkSoft, modifier = Modifier.weight(1f))
+                        QTag("${scheduled.size} 条", color = q.inkSoft)
+                    }
+                    Text(
+                        "到点由 AI 以自己口吻私聊发出，走同一拟人发送层，双向落库；受「允许主动发消息」总开关控制，不受活跃时段限制。" +
+                            "仅一次错过 24 小时内补发一次、超过 24 小时标记过期；每天重复错过不补等下一次；醒着的是 AI 时暂缓，切回其他身份后 24 小时内补发。",
+                        style = QType.small,
+                        color = q.inkFaint,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                    if (scheduled.isEmpty()) {
+                        Text(
+                            "还没有定时消息。",
+                            style = QType.small,
+                            color = q.inkFaint,
+                            modifier = Modifier.padding(top = 8.dp),
+                        )
+                    } else {
+                        scheduled.forEach { item ->
+                            ScheduledRow(
+                                item = item,
+                                targetName = humanNames[item.humanMemberId] ?: "已离开的成员",
+                                onToggle = { checked ->
+                                    vault.launch { runCatching { vault.ai.setScheduledEnabled(item.id, checked) } }
+                                },
+                                onEdit = { scheduledEditor = ScheduledEditRequest(item) },
+                                onDelete = { confirmDeleteScheduled = item },
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    QButton(
+                        "新增定时消息",
+                        { scheduledEditor = ScheduledEditRequest(null) },
+                        variant = BtnVariant.Tonal,
+                        size = BtnSize.Sm,
+                        icon = QIcons.plus,
+                        enabled = humans.isNotEmpty(),
+                    )
+                    if (humans.isEmpty()) {
+                        Text(
+                            "先请一位人类成员住进来，才能设置定时消息。",
+                            style = QType.small,
+                            color = q.inkFaint,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                    }
                 }
 
-                /* ---------------- 关系与好感度（入口骨架） ---------------- */
+                /* ---------------- 关系与好感度 ---------------- */
                 SectionTitle("关系与好感度", Modifier.padding(horizontal = 4.dp))
                 Panel(Modifier.padding(horizontal = 20.dp), padding = 16.dp) {
                     Text(
-                        "每位人类成员独立计算好感度，初始 30（初识）。分数、阶段、变化记录与重置会在下一段接入。",
+                        "每位人类成员独立计算：0～100，初始 30（初识）。生疏 0–19、初识 20–39、熟悉 40–59、亲近 60–79、依赖 80–100。" +
+                            "每天第一次聊天 +1；每聊满 5 轮有来有回 +1（每天最多 +3）；回复主动消息 +2（每天一次）；" +
+                            "群聊里 @ 或叫到名字并得到回复 +1（每天一次）；每天合计最多 +5。连续 7 天没聊，从第 8 天起每天 -0.5，最低 10。",
                         style = QType.small,
-                        color = q.inkSoft,
+                        color = q.inkFaint,
                     )
+                    if (humans.isEmpty()) {
+                        Text(
+                            "这里还没有人类成员。",
+                            style = QType.small,
+                            color = q.inkFaint,
+                            modifier = Modifier.padding(top = 10.dp),
+                        )
+                    } else {
+                        humans.forEach { human ->
+                            AffectionCard(
+                                vault = vault,
+                                aiMemberId = member.id,
+                                human = human,
+                                onReset = { confirmResetAffection = human },
+                            )
+                        }
+                    }
                 }
                 Spacer(Modifier.height(28.dp))
             }
@@ -463,6 +688,635 @@ fun AiSettingsScreen(
             },
             onDismiss = { deletingService = null },
         )
+    }
+    memoryDetail?.let { human ->
+        MemoryDetailSheet(
+            vault = vault,
+            aiMemberId = member.id,
+            human = human,
+            onDismiss = { memoryDetail = null },
+            onRequestClear = {
+                memoryDetail = null
+                confirmClearMemory = human
+            },
+        )
+    }
+    confirmClearMemory?.let { human ->
+        ConfirmDialog(
+            title = "清空「${human.name}」的记忆？",
+            body = "会清空「${member.name}」对「${human.name}」的人物画像、共同记忆摘要与约定；聊天记录与表达库不受影响，无法撤销。",
+            confirmText = "清空",
+            onConfirm = {
+                scope.launch {
+                    val ok = runCatching { vault.ai.clearMemory(member.id, human.id) }.isSuccess
+                    toast(if (ok) "已清空这份记忆" else "清空失败，请再试一次")
+                }
+            },
+            onDismiss = { confirmClearMemory = null },
+        )
+    }
+    if (confirmClearAllMemories) {
+        ConfirmDialog(
+            title = "清空全部记忆？",
+            body = "会清空「${member.name}」对所有人的画像、共同记忆摘要与约定（当前 $memoryCount 份）；聊天记录、表达库与好感度不受影响，无法撤销。",
+            confirmText = "清空全部",
+            onConfirm = {
+                scope.launch {
+                    val ok = runCatching { vault.ai.clearAllMemories(member.id) }.isSuccess
+                    toast(if (ok) "已清空全部记忆" else "清空失败，请再试一次")
+                }
+            },
+            onDismiss = { confirmClearAllMemories = false },
+        )
+    }
+    confirmDeleteExpression?.let { expression ->
+        ConfirmDialog(
+            title = "删除这条表达？",
+            body = "当${expression.situation}时，可以${expression.expression}",
+            confirmText = "删除",
+            onConfirm = {
+                scope.launch {
+                    val ok = runCatching { vault.ai.deleteExpression(expression.id) }.isSuccess
+                    toast(if (ok) "已删除这条表达" else "删除失败，请再试一次")
+                }
+            },
+            onDismiss = { confirmDeleteExpression = null },
+        )
+    }
+    if (expressionAdding) {
+        ExpressionAddSheet(
+            vault = vault,
+            aiMemberId = member.id,
+            humans = humans,
+            onDismiss = { expressionAdding = false },
+        )
+    }
+    if (proactiveTargetSheet) {
+        QSheet(
+            onDismiss = { proactiveTargetSheet = false },
+            title = "立即试发一条主动消息",
+            subtitle = "选一位人类成员，AI 会用自己口吻主动发 1～2 条简短消息。",
+        ) {
+            humans.forEach { human ->
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(enabled = !proactiveSending) { sendProactiveTest(human) }
+                        .heightIn(min = 56.dp)
+                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Avatar(human.name, human.tint, 36.dp, avatar = human.avatar)
+                    Text(
+                        human.name,
+                        style = QType.sub,
+                        color = q.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(QIcons.send, contentDescription = null, tint = q.primary, modifier = Modifier.size(18.dp))
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+    scheduledEditor?.let { request ->
+        ScheduledEditorSheet(
+            vault = vault,
+            aiMemberId = member.id,
+            humans = humans,
+            existing = request.existing,
+            onDismiss = { scheduledEditor = null },
+        )
+    }
+    confirmDeleteScheduled?.let { item ->
+        ConfirmDialog(
+            title = "删除这条定时消息？",
+            body = "${item.time} · ${ScheduleRules.repeatLabel(item.repeat)} · ${humanNames[item.humanMemberId] ?: "已离开的成员"}",
+            confirmText = "删除",
+            onConfirm = {
+                scope.launch {
+                    val ok = runCatching { vault.ai.deleteScheduled(item.id) }.isSuccess
+                    toast(if (ok) "已删除定时消息" else "删除失败，请再试一次")
+                }
+            },
+            onDismiss = { confirmDeleteScheduled = null },
+        )
+    }
+    confirmResetAffection?.let { human ->
+        ConfirmDialog(
+            title = "重置与「${human.name}」的关系？",
+            body = "好感度会回到 30（初识），变化记录全部清空；聊天记录、记忆与表达库不受影响，无法撤销。",
+            confirmText = "重置",
+            onConfirm = {
+                scope.launch {
+                    val ok = runCatching { vault.ai.resetAffection(member.id, human.id) }.isSuccess
+                    toast(if (ok) "关系已重置为 30（初识）" else "重置失败，请再试一次")
+                }
+            },
+            onDismiss = { confirmResetAffection = null },
+        )
+    }
+}
+
+@Composable
+private fun MemoryRow(
+    vault: Vault,
+    aiMemberId: Long,
+    human: Member,
+    onClick: () -> Unit,
+) {
+    val q = LocalQ.current
+    val memory by remember(aiMemberId, human.id) { vault.ai.observeMemory(aiMemberId, human.id) }
+        .collectAsStateWithLifecycle(initialValue = null)
+    val now = remember { System.currentTimeMillis() }
+    val updatedText = memory?.updatedAt?.takeIf { it > 0L }?.let {
+        "${TimeText.dayLabel(it, now)} ${TimeText.clock(it)}"
+    } ?: "还没有记忆"
+    val excerpt = memory?.profile?.trim().orEmpty().ifBlank { memory?.summary?.trim().orEmpty() }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .heightIn(min = 58.dp)
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Avatar(human.name, human.tint, 36.dp, avatar = human.avatar)
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(human.name, style = QType.sub, color = q.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(updatedText, style = QType.small, color = q.inkFaint, maxLines = 1)
+            }
+            Text(
+                excerpt.ifBlank { "还没有画像，聊几轮后会自动记住" },
+                style = QType.small,
+                color = q.inkSoft,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+        }
+        Icon(QIcons.chevronRight, contentDescription = "查看记忆", tint = q.inkFaint, modifier = Modifier.size(18.dp))
+    }
+}
+
+@Composable
+private fun MemoryDetailSheet(
+    vault: Vault,
+    aiMemberId: Long,
+    human: Member,
+    onDismiss: () -> Unit,
+    onRequestClear: () -> Unit,
+) {
+    val q = LocalQ.current
+    val toast = LocalToast.current
+    val scope = rememberCoroutineScope()
+    var profileDraft by remember { mutableStateOf("") }
+    var summaryDraft by remember { mutableStateOf("") }
+    var saving by remember { mutableStateOf(false) }
+    LaunchedEffect(aiMemberId, human.id) {
+        val memory = runCatching { vault.ai.loadMemory(aiMemberId, human.id) }.getOrNull()
+        profileDraft = memory?.profile.orEmpty()
+        summaryDraft = memory?.summary.orEmpty()
+    }
+    QSheet(
+        onDismiss = { if (!saving) onDismiss() },
+        title = "记忆 · ${human.name}",
+        subtitle = "只属于「${human.name}」与这位 AI 之间；可以手动修改或清空。",
+    ) {
+        Text("人物画像（最多 ${MemoryRules.PROFILE_MAX} 字）", style = QType.label, color = q.inkSoft)
+        Spacer(Modifier.height(6.dp))
+        QField(
+            value = profileDraft,
+            onValueChange = { profileDraft = it.take(MemoryRules.PROFILE_MAX) },
+            modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp),
+            placeholder = "称呼、身份、喜好、雷区、重要日期、约定、关系备注…",
+            singleLine = false,
+            maxLines = 8,
+        )
+        Text(
+            "${profileDraft.length} / ${MemoryRules.PROFILE_MAX}",
+            style = QType.monoSmall,
+            color = if (profileDraft.length >= MemoryRules.PROFILE_MAX) q.error else q.inkFaint,
+            modifier = Modifier.padding(top = 4.dp),
+        )
+        Spacer(Modifier.height(10.dp))
+        Text("共同记忆摘要（最多 ${MemoryRules.SUMMARY_MAX} 字）", style = QType.label, color = q.inkSoft)
+        Spacer(Modifier.height(6.dp))
+        QField(
+            value = summaryDraft,
+            onValueChange = { summaryDraft = it.take(MemoryRules.SUMMARY_MAX) },
+            modifier = Modifier.fillMaxWidth().heightIn(min = 100.dp),
+            placeholder = "最近几段聊天的简短回顾…",
+            singleLine = false,
+            maxLines = 6,
+        )
+        Text(
+            "${summaryDraft.length} / ${MemoryRules.SUMMARY_MAX}",
+            style = QType.monoSmall,
+            color = if (summaryDraft.length >= MemoryRules.SUMMARY_MAX) q.error else q.inkFaint,
+            modifier = Modifier.padding(top = 4.dp),
+        )
+        Spacer(Modifier.height(16.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            QButton(
+                "取消",
+                { if (!saving) onDismiss() },
+                variant = BtnVariant.Tonal,
+                modifier = Modifier.weight(1f),
+                enabled = !saving,
+            )
+            QButton(
+                if (saving) "保存中…" else "保存",
+                {
+                    if (saving) return@QButton
+                    saving = true
+                    scope.launch {
+                        val ok = runCatching {
+                            vault.ai.saveMemory(aiMemberId, human.id, profileDraft, summaryDraft)
+                        }.getOrDefault(false)
+                        saving = false
+                        if (ok) {
+                            toast("记忆已保存")
+                            onDismiss()
+                        } else {
+                            toast("记忆没能保存，请再试一次")
+                        }
+                    }
+                },
+                variant = BtnVariant.Filled,
+                modifier = Modifier.weight(1f),
+                enabled = !saving,
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        QButton(
+            "清空这份记忆",
+            { if (!saving) onRequestClear() },
+            variant = BtnVariant.Outlined,
+            modifier = Modifier.fillMaxWidth(),
+            enabled = !saving,
+        )
+        Spacer(Modifier.height(8.dp))
+    }
+}
+
+@Composable
+private fun ScheduledRow(
+    item: AiScheduledMessage,
+    targetName: String,
+    onToggle: (Boolean) -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val q = LocalQ.current
+    val expired = item.status == ScheduleRules.STATUS_EXPIRED
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(q.surfaceLow)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(item.time, style = QType.h3, color = if (expired) q.inkFaint else q.ink)
+            QTag(ScheduleRules.repeatLabel(item.repeat), color = q.inkSoft)
+            if (expired) QTag("已过期", color = q.inkFaint)
+            Spacer(Modifier.weight(1f))
+            Switch(
+                checked = item.enabled && !expired,
+                onCheckedChange = onToggle,
+                enabled = !expired,
+                colors = SwitchDefaults.colors(
+                    checkedTrackColor = q.primary,
+                    checkedThumbColor = q.onPrimary,
+                    uncheckedTrackColor = q.surfaceHigh,
+                    uncheckedBorderColor = q.line,
+                    uncheckedThumbColor = q.surface,
+                ),
+            )
+        }
+        Text(
+            "发给：$targetName",
+            style = QType.small,
+            color = q.inkSoft,
+            modifier = Modifier.padding(top = 2.dp),
+        )
+        Text(
+            if (item.content.isBlank()) "内容：由 AI 按当前关系和时间自由发挥" else "内容：${item.content}",
+            style = QType.small,
+            color = q.inkFaint,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 2.dp),
+        )
+        Row(
+            Modifier.fillMaxWidth().padding(top = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            QButton("编辑", onEdit, variant = BtnVariant.Ghost, size = BtnSize.Sm)
+            QButton("删除", onDelete, variant = BtnVariant.Outlined, size = BtnSize.Sm)
+        }
+    }
+}
+
+@Composable
+private fun AffectionCard(
+    vault: Vault,
+    aiMemberId: Long,
+    human: Member,
+    onReset: () -> Unit,
+) {
+    val q = LocalQ.current
+    val affection by remember(aiMemberId, human.id) { vault.ai.observeAffection(aiMemberId, human.id) }
+        .collectAsStateWithLifecycle(initialValue = null)
+    val logs by remember(aiMemberId, human.id) { vault.ai.observeAffectionLogs(aiMemberId, human.id) }
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    LaunchedEffect(aiMemberId, human.id) {
+        vault.launch { runCatching { vault.ai.applyDecay(aiMemberId, human.id) } }
+    }
+    val score = affection?.score ?: AffectionRules.INITIAL_SCORE
+    val now = remember { System.currentTimeMillis() }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(top = 10.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(q.surfaceLow)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Avatar(human.name, human.tint, 36.dp, avatar = human.avatar)
+            Column(Modifier.weight(1f)) {
+                Text(human.name, style = QType.sub, color = q.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    "关系：${AffectionRules.stageLabel(score)} · ${AffectionRules.displayScore(score)}",
+                    style = QType.small,
+                    color = q.primary,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            QButton("重置", onReset, variant = BtnVariant.Outlined, size = BtnSize.Sm)
+        }
+        DividerLine(Modifier.padding(vertical = 8.dp))
+        if (logs.isEmpty()) {
+            Text("还没有变化记录", style = QType.small, color = q.inkFaint)
+        } else {
+            Text("最近变化（最多 20 条）", style = QType.label, color = q.inkSoft)
+            logs.forEach { log ->
+                AffectionLogLine(log, now)
+            }
+        }
+    }
+}
+
+@Composable
+private fun AffectionLogLine(log: AiAffectionLog, now: Long) {
+    val q = LocalQ.current
+    val deltaText = if (log.delta > 0) "+${trimDelta(log.delta)}" else trimDelta(log.delta)
+    Row(
+        Modifier.fillMaxWidth().padding(top = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            deltaText,
+            style = QType.monoSmall,
+            color = if (log.delta >= 0) q.success else q.error,
+        )
+        Text(
+            log.reason,
+            style = QType.small,
+            color = q.inkSoft,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            "${TimeText.dayLabel(log.createdAt, now)} ${TimeText.clock(log.createdAt)}",
+            style = QType.small,
+            color = q.inkFaint,
+            maxLines = 1,
+        )
+    }
+}
+
+private fun trimDelta(delta: Double): String {
+    val rounded = Math.round(delta * 10.0) / 10.0
+    return if (rounded == rounded.toLong().toDouble()) rounded.toLong().toString() else rounded.toString()
+}
+
+@Composable
+private fun ExpressionAddSheet(
+    vault: Vault,
+    aiMemberId: Long,
+    humans: List<Member>,
+    onDismiss: () -> Unit,
+) {
+    val q = LocalQ.current
+    val toast = LocalToast.current
+    val scope = rememberCoroutineScope()
+    var targetId by remember { mutableStateOf(humans.firstOrNull()?.id) }
+    var situation by remember { mutableStateOf("") }
+    var expression by remember { mutableStateOf("") }
+    var saving by remember { mutableStateOf(false) }
+
+    QSheet(
+        onDismiss = { if (!saving) onDismiss() },
+        title = "手动添加表达",
+        subtitle = "会以「当……时，可以……」的形式保存，只在和对应人类聊天时自然融入。",
+    ) {
+        if (humans.size > 1) {
+            Text("对谁生效", style = QType.label, color = q.inkSoft)
+            Spacer(Modifier.height(4.dp))
+            humans.forEach { human ->
+                SelectRow(human.name, targetId == human.id) { targetId = human.id }
+            }
+            Spacer(Modifier.height(8.dp))
+        } else {
+            Text(
+                "对「${humans.firstOrNull()?.name ?: "人类成员"}」生效",
+                style = QType.small,
+                color = q.inkFaint,
+            )
+            Spacer(Modifier.height(8.dp))
+        }
+        Text("当……时", style = QType.label, color = q.inkSoft)
+        Spacer(Modifier.height(6.dp))
+        QField(
+            value = situation,
+            onValueChange = { situation = it.take(ExpressionRules.SITUATION_MAX) },
+            modifier = Modifier.fillMaxWidth(),
+            placeholder = "例如：对方说累了",
+        )
+        Spacer(Modifier.height(10.dp))
+        Text("可以……", style = QType.label, color = q.inkSoft)
+        Spacer(Modifier.height(6.dp))
+        QField(
+            value = expression,
+            onValueChange = { expression = it.take(ExpressionRules.EXPRESSION_MAX) },
+            modifier = Modifier.fillMaxWidth(),
+            placeholder = "例如：先安慰一句，别急着讲道理",
+        )
+        Spacer(Modifier.height(18.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            QButton("取消", { if (!saving) onDismiss() }, variant = BtnVariant.Tonal, modifier = Modifier.weight(1f), enabled = !saving)
+            QButton(
+                if (saving) "保存中…" else "保存",
+                {
+                    if (saving) return@QButton
+                    val humanId = targetId ?: return@QButton
+                    if (situation.isBlank() || expression.isBlank()) {
+                        toast("「当……时」和「可以……」都要填")
+                        return@QButton
+                    }
+                    saving = true
+                    scope.launch {
+                        val ok = runCatching {
+                            vault.ai.addExpression(aiMemberId, humanId, situation, expression)
+                        }.getOrDefault(false)
+                        saving = false
+                        if (ok) {
+                            toast("表达已添加")
+                            onDismiss()
+                        } else {
+                            toast("添加失败，请再试一次")
+                        }
+                    }
+                },
+                variant = BtnVariant.Filled,
+                modifier = Modifier.weight(1f),
+                enabled = !saving && situation.isNotBlank() && expression.isNotBlank(),
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+    }
+}
+
+@Composable
+private fun ScheduledEditorSheet(
+    vault: Vault,
+    aiMemberId: Long,
+    humans: List<Member>,
+    existing: AiScheduledMessage?,
+    onDismiss: () -> Unit,
+) {
+    val q = LocalQ.current
+    val toast = LocalToast.current
+    val scope = rememberCoroutineScope()
+    var time by remember { mutableStateOf(existing?.time ?: "09:00") }
+    var repeat by remember { mutableStateOf(existing?.repeat ?: ScheduleRules.REPEAT_ONCE) }
+    var targetId by remember {
+        mutableStateOf(
+            existing?.humanMemberId ?: humans.firstOrNull()?.id,
+        )
+    }
+    var content by remember { mutableStateOf(existing?.content.orEmpty()) }
+    var enabled by remember { mutableStateOf(existing?.enabled ?: true) }
+    var saving by remember { mutableStateOf(false) }
+
+    QSheet(
+        onDismiss = { if (!saving) onDismiss() },
+        title = if (existing == null) "新增定时消息" else "编辑定时消息",
+        subtitle = "到点由 AI 以自己口吻私聊发出，受「允许主动发消息」总开关控制，不受活跃时段限制。",
+    ) {
+        Text("时间（时:分）", style = QType.label, color = q.inkSoft)
+        Spacer(Modifier.height(6.dp))
+        QField(
+            value = time,
+            onValueChange = { time = it.take(5) },
+            modifier = Modifier.fillMaxWidth(),
+            placeholder = "09:00",
+            keyboardType = KeyboardType.Text,
+        )
+        Text("格式像 09:00 或 21:30。", style = QType.small, color = q.inkFaint, modifier = Modifier.padding(top = 4.dp))
+        Spacer(Modifier.height(10.dp))
+        Text("重复", style = QType.label, color = q.inkSoft)
+        Spacer(Modifier.height(6.dp))
+        val repeats = listOf(ScheduleRules.REPEAT_ONCE, ScheduleRules.REPEAT_DAILY)
+        Segmented(
+            listOf("仅一次", "每天"),
+            repeats.indexOf(repeat).coerceAtLeast(0),
+            onSelect = { repeat = repeats[it] },
+        )
+        Spacer(Modifier.height(10.dp))
+        Text("发送对象", style = QType.label, color = q.inkSoft)
+        Spacer(Modifier.height(4.dp))
+        humans.forEach { human ->
+            SelectRow(human.name, targetId == human.id) { targetId = human.id }
+        }
+        Spacer(Modifier.height(10.dp))
+        Text("内容（可留空）", style = QType.label, color = q.inkSoft)
+        Spacer(Modifier.height(6.dp))
+        QField(
+            value = content,
+            onValueChange = { content = it.take(200) },
+            modifier = Modifier.fillMaxWidth().heightIn(min = 84.dp),
+            placeholder = "留空由 AI 按当前关系和时间自由发挥；填了就是固定要说的话",
+            singleLine = false,
+            maxLines = 4,
+        )
+        Spacer(Modifier.height(10.dp))
+        SwitchRow(
+            "启用这条定时消息",
+            if (repeat == ScheduleRules.REPEAT_ONCE) "仅一次：24 小时内补发一次，超过 24 小时标记过期。" else "每天：错过不补，等下一次设定时间。",
+            enabled,
+        ) { enabled = it }
+        Spacer(Modifier.height(16.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            QButton("取消", { if (!saving) onDismiss() }, variant = BtnVariant.Tonal, modifier = Modifier.weight(1f), enabled = !saving)
+            QButton(
+                if (saving) "保存中…" else "保存",
+                {
+                    if (saving) return@QButton
+                    val humanId = targetId
+                    if (humanId == null) {
+                        toast("先选一位发送对象")
+                        return@QButton
+                    }
+                    val cleanTime = AiRules.normalizeClock(time)
+                    if (cleanTime == null) {
+                        toast("时间格式要像 09:00 这样")
+                        return@QButton
+                    }
+                    saving = true
+                    scope.launch {
+                        val ok = runCatching {
+                            vault.ai.saveScheduled(
+                                id = existing?.id,
+                                aiMemberId = aiMemberId,
+                                humanMemberId = humanId,
+                                time = cleanTime,
+                                repeat = repeat,
+                                content = content,
+                                enabled = enabled,
+                            )
+                        }.getOrDefault(false)
+                        saving = false
+                        if (ok) {
+                            time = cleanTime
+                            toast(if (existing == null) "定时消息已添加" else "定时消息已保存")
+                            onDismiss()
+                        } else {
+                            toast("保存失败，请再试一次")
+                        }
+                    }
+                },
+                variant = BtnVariant.Filled,
+                modifier = Modifier.weight(1f),
+                enabled = !saving && humans.isNotEmpty(),
+            )
+        }
+        Spacer(Modifier.height(8.dp))
     }
 }
 

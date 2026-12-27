@@ -121,8 +121,9 @@ interface KeptMessageDao {
         MemberTag::class, MemberTagLink::class,
         AiService::class, AiProfile::class, AiPendingRound::class,
         AiMemory::class, AiExpression::class, AiAffection::class, AiAffectionLog::class,
+        AiRelationState::class, AiScheduledMessage::class, AiGroupState::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = false,
 )
 abstract class SystemDatabase : RoomDatabase() {
@@ -133,6 +134,12 @@ abstract class SystemDatabase : RoomDatabase() {
     abstract fun aiProfileDao(): AiProfileDao
     abstract fun aiPendingRoundDao(): AiPendingRoundDao
     abstract fun aiExtrasDao(): AiExtrasDao
+    abstract fun aiMemoryDao(): AiMemoryDao
+    abstract fun aiExpressionDao(): AiExpressionDao
+    abstract fun aiAffectionDao(): AiAffectionDao
+    abstract fun aiRelationStateDao(): AiRelationStateDao
+    abstract fun aiScheduledMessageDao(): AiScheduledMessageDao
+    abstract fun aiGroupStateDao(): AiGroupStateDao
 
     companion object {
         /** 版本 1 → 2：成员增加账号密码哈希与管理员标记，首位成员（最早住进来的）成为管理员。 */
@@ -307,6 +314,50 @@ abstract class SystemDatabase : RoomDatabase() {
                         "ON `ai_affection_logs` (`aiMemberId`, `humanMemberId`)",
                 )
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_affection_logs_humanMemberId` ON `ai_affection_logs` (`humanMemberId`)")
+            }
+        }
+
+        /**
+         * 版本 6 → 7：新增 09-B 的关系状态、定时消息、群聊主动状态三张表，只建表加索引，不动旧数据。
+         */
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `ai_relation_state` (" +
+                        "`aiMemberId` INTEGER NOT NULL, `humanMemberId` INTEGER NOT NULL, " +
+                        "`roundsSinceMemory` INTEGER NOT NULL, `lastMemoryAt` INTEGER NOT NULL, " +
+                        "`humanMessagesSinceLearn` INTEGER NOT NULL, `lastExpressionId` INTEGER NOT NULL, " +
+                        "`lastFirstChatDay` TEXT NOT NULL, `roundDay` TEXT NOT NULL, `roundCount` INTEGER NOT NULL, " +
+                        "`lastCountedHumanMessageId` INTEGER NOT NULL, `proactiveReplyDay` TEXT NOT NULL, " +
+                        "`groupCallDay` TEXT NOT NULL, `lastProactiveAt` INTEGER NOT NULL, `proactiveDay` TEXT NOT NULL, " +
+                        "`proactiveTodayCount` INTEGER NOT NULL, `unansweredStreak` INTEGER NOT NULL, " +
+                        "`awaitingReply` INTEGER NOT NULL, `recentTriggers` TEXT NOT NULL, `lastSlotKey` TEXT NOT NULL, " +
+                        "`agreements` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`aiMemberId`, `humanMemberId`), " +
+                        "FOREIGN KEY(`aiMemberId`) REFERENCES `members`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE, " +
+                        "FOREIGN KEY(`humanMemberId`) REFERENCES `members`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_relation_state_humanMemberId` ON `ai_relation_state` (`humanMemberId`)")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `ai_scheduled_messages` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `aiMemberId` INTEGER NOT NULL, " +
+                        "`humanMemberId` INTEGER NOT NULL, `time` TEXT NOT NULL, `repeat` TEXT NOT NULL, " +
+                        "`content` TEXT NOT NULL, `enabled` INTEGER NOT NULL, `status` TEXT NOT NULL, " +
+                        "`fireAt` INTEGER NOT NULL, `lastHandledDay` TEXT NOT NULL, `pendingDueAt` INTEGER NOT NULL, " +
+                        "`lastFiredAt` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, " +
+                        "FOREIGN KEY(`aiMemberId`) REFERENCES `members`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE, " +
+                        "FOREIGN KEY(`humanMemberId`) REFERENCES `members`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_scheduled_messages_aiMemberId` ON `ai_scheduled_messages` (`aiMemberId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_scheduled_messages_humanMemberId` ON `ai_scheduled_messages` (`humanMemberId`)")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `ai_group_state` (" +
+                        "`aiMemberId` INTEGER NOT NULL, `groupSyncKey` TEXT NOT NULL, " +
+                        "`lastProactiveAt` INTEGER NOT NULL, `day` TEXT NOT NULL, `todayCount` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`aiMemberId`, `groupSyncKey`), " +
+                        "FOREIGN KEY(`aiMemberId`) REFERENCES `members`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_group_state_groupSyncKey` ON `ai_group_state` (`groupSyncKey`)")
             }
         }
     }

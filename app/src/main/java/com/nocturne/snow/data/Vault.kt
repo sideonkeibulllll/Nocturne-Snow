@@ -16,12 +16,14 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.security.MessageDigest
 import java.util.UUID
@@ -47,6 +49,7 @@ class Vault(context: Context) {
             SystemDatabase.MIGRATION_3_4,
             SystemDatabase.MIGRATION_4_5,
             SystemDatabase.MIGRATION_5_6,
+            SystemDatabase.MIGRATION_6_7,
         )
         .build()
     internal val memberDao = systemDb.memberDao()
@@ -56,6 +59,12 @@ class Vault(context: Context) {
     internal val aiProfileDao = systemDb.aiProfileDao()
     internal val aiPendingDao = systemDb.aiPendingRoundDao()
     internal val aiExtrasDao = systemDb.aiExtrasDao()
+    internal val aiMemoryDao = systemDb.aiMemoryDao()
+    internal val aiExpressionDao = systemDb.aiExpressionDao()
+    internal val aiAffectionDao = systemDb.aiAffectionDao()
+    internal val aiRelationStateDao = systemDb.aiRelationStateDao()
+    internal val aiScheduledMessageDao = systemDb.aiScheduledMessageDao()
+    internal val aiGroupStateDao = systemDb.aiGroupStateDao()
     private val momentMigrationLock = Mutex()
     private val aiCreateLock = Mutex()
 
@@ -98,6 +107,72 @@ class Vault(context: Context) {
         _pendingShare.value = uri
     }
 
+    /* ------------------------------------------------------------------ AI 通知与跳转 */
+
+    private val _notifyMention = MutableStateFlow(prefs.getBoolean(KEY_NOTIFY_MENTION, true))
+    /** 「被@时发送系统通知」开关，默认开。 */
+    val notifyMentionEnabled: StateFlow<Boolean> = _notifyMention
+
+    private val _notifyAiMessage = MutableStateFlow(prefs.getBoolean(KEY_NOTIFY_AI_MESSAGE, true))
+    /** 「后台收到 AI 消息时发送系统通知」开关，默认开。 */
+    val notifyAiMessageEnabled: StateFlow<Boolean> = _notifyAiMessage
+
+    fun setNotifyMention(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_NOTIFY_MENTION, enabled).apply()
+        _notifyMention.value = enabled
+    }
+
+    fun setNotifyAiMessage(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_NOTIFY_AI_MESSAGE, enabled).apply()
+        _notifyAiMessage.value = enabled
+    }
+
+    /** 系统通知权限是否已经请求过（拒绝后不反复弹）。 */
+    fun shouldRequestNotificationPermission(): Boolean =
+        !NotificationHelper.hasPermission(app) && !prefs.getBoolean(KEY_NOTIFY_PERM_ASKED, false)
+
+    fun markNotificationPermissionAsked() {
+        prefs.edit().putBoolean(KEY_NOTIFY_PERM_ASKED, true).apply()
+    }
+
+    /** 点击 AI 通知后要打开的私聊目标；由 MemberSpace 消费。 */
+    data class AiChatTarget(val humanMemberId: Long, val aiMemberId: Long)
+
+    private val _pendingOpenChat = MutableStateFlow<AiChatTarget?>(null)
+    val pendingOpenChat: StateFlow<AiChatTarget?> = _pendingOpenChat
+
+    fun requestOpenAiChat(humanMemberId: Long, aiMemberId: Long) {
+        _pendingOpenChat.value = AiChatTarget(humanMemberId, aiMemberId)
+    }
+
+    fun consumeOpenAiChat() {
+        _pendingOpenChat.value = null
+    }
+
+    private val _aiTyping = MutableStateFlow<Set<Pair<Long, Long>>>(emptySet())
+    /** 正在按节奏发主动/定时消息的私聊（人类成员 id 对 会话 id）：聊天页据此显示「正在输入…」。 */
+    val aiTyping: StateFlow<Set<Pair<Long, Long>>> = _aiTyping
+
+    fun setAiTyping(humanMemberId: Long, conversationId: Long, typing: Boolean) {
+        val key = humanMemberId to conversationId
+        _aiTyping.value = if (typing) _aiTyping.value + key else _aiTyping.value - key
+    }
+
+    internal fun appContext(): Context = app
+
+    suspend fun awaitReadyOrNull(): Boolean = withTimeoutOrNull(9000L) {
+        phase.first { it != Phase.Loading }
+        phase.value == Phase.Ready
+    } ?: false
+
+    fun onAppForeground() {
+        scope.launch { runCatching { ai.onAppForeground() } }
+    }
+
+    fun onAppBackground() {
+        scope.launch { runCatching { ai.onAppBackground() } }
+    }
+
     private val viewingLock = Any()
     private val _viewing = MutableStateFlow<Map<Long, Long>>(emptyMap())
 
@@ -122,6 +197,7 @@ class Vault(context: Context) {
     private val cache = LinkedHashMap<Long, MemberStore>(4, 0.75f, true)
 
     init {
+        runCatching { NotificationHelper.ensureChannels(app) }
         scope.launch {
             runCatching { ensureAdminExists() }
             runCatching { ai.ensureBuiltinService() }
@@ -624,6 +700,8 @@ class Vault(context: Context) {
         _phase.value = Phase.Ready
         // 上次杀 App 时没来得及回复的 AI 轮次：24 小时内补生成一次
         runCatching { ai.recoverOnStartup() }.onFailure { Log.w(TAG, "recover ai rounds failed", it) }
+        // 记忆衰减、主动陪伴与定时消息检查、系统闹钟预约
+        runCatching { ai.onAppReady() }.onFailure { Log.w(TAG, "ai onAppReady failed", it) }
     }
 
     /** 让某位成员世界的通讯录与 system.db 里的全部同住成员保持一致。 */
@@ -1012,9 +1090,35 @@ class Vault(context: Context) {
                 val message = store.insertGroupMessage(groupId, speakAs, content, System.currentTimeMillis())
                 runCatching { mirrorGroupMessage(store, groupId, message) }
                     .onFailure { Log.w(TAG, "mirror group message failed", it) }
+                // 群聊里的 AI 行为：被 @ / 叫名字时回复，开启主动插话时克制地偶尔插一句
+                val owner = _active.value ?: memberDao.byId(store.memberId)
+                if (owner != null) {
+                    runCatching { ai.onGroupMessage(owner, store, groupId, message) }
+                        .onFailure { Log.w(TAG, "ai onGroupMessage failed", it) }
+                }
                 message
             }
         }
+
+    /**
+     * 以某位成员世界的身份写一条群消息并镜像到其他参与者（AI 群聊回复使用）：
+     * 源世界按 [unread] 计未读，镜像规则与普通群消息完全一致。
+     */
+    internal suspend fun sendGroupFromWorld(
+        worldOwner: Member,
+        groupId: Long,
+        senderContactId: Long?,
+        content: Content,
+        unread: Boolean,
+    ): GroupMessage? = withContext(Dispatchers.IO) {
+        runCatching {
+            val store = open(worldOwner)
+            val message = store.insertGroupMessage(groupId, senderContactId, content, System.currentTimeMillis(), unread = unread)
+            runCatching { mirrorGroupMessage(store, groupId, message) }
+                .onFailure { Log.w(TAG, "mirror ai group message failed", it) }
+            message
+        }.getOrNull()
+    }
 
     suspend fun sendGroupImage(groupId: Long, speakAs: Long?, uri: Uri): Boolean =
         withContext(Dispatchers.IO) {
@@ -1042,6 +1146,11 @@ class Vault(context: Context) {
             val sent = store.groupMessage(messageId) ?: return false
             runCatching { mirrorGroupMessage(store, pending.groupId, sent) }
                 .onFailure { Log.w(TAG, "mirror group image failed", it) }
+            val owner = _active.value ?: memberDao.byId(store.memberId)
+            if (owner != null) {
+                runCatching { ai.onGroupMessage(owner, store, pending.groupId, sent) }
+                    .onFailure { Log.w(TAG, "ai onGroupMessage image failed", it) }
+            }
             true
         } catch (e: Exception) {
             store.markGroupFailed(messageId)
@@ -1539,5 +1648,8 @@ class Vault(context: Context) {
         private const val KEY_GATE = "gate_before_switch"
         private const val KEY_MOMENTS_MIGRATED = "moments_migrated_v1"
         private const val KEY_DEFAULT_AI_CREATED = "default_ai_created"
+        private const val KEY_NOTIFY_MENTION = "notify_mention"
+        private const val KEY_NOTIFY_AI_MESSAGE = "notify_ai_message"
+        private const val KEY_NOTIFY_PERM_ASKED = "notify_perm_asked"
     }
 }

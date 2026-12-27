@@ -148,8 +148,18 @@ fun ChatScreen(
     // 当前会话的 AI 待生成 / 失败状态：PENDING 时顶栏显示「正在输入…」，FAILED 时输入栏上方显示可点重试提示
     val aiRound by remember(conversationId, me.id) { vault.ai.observeRound(me.id, conversationId) }
         .collectAsStateWithLifecycle(initialValue = null)
-    val aiTyping = peerIsAi && aiRound?.status == AiPendingRound.STATUS_PENDING
+    // 主动/定时消息按节奏吐字期间也显示「正在输入…」
+    val aiTypingKeys by vault.aiTyping.collectAsStateWithLifecycle()
+    val aiTyping = peerIsAi &&
+        (aiRound?.status == AiPendingRound.STATUS_PENDING || (me.id to conversationId) in aiTypingKeys)
     val aiFailed = !readOnly && peerIsAi && aiRound?.status == AiPendingRound.STATUS_FAILED
+    // 打开与 AI 的私聊时清掉对应通知
+    LaunchedEffect(peerIsAi, peerMember?.id, me.id) {
+        val peerId = peerMember?.id
+        if (peerIsAi && peerId != null && !me.isAi) {
+            com.nocturne.snow.data.NotificationHelper.cancelAiMessage(context, peerId, me.id)
+        }
+    }
     // 事项投票：只观察这位成员自己的库，未定案数量直接来自真实投票数据
     val polls by store.observePolls(conversationId).collectAsStateWithLifecycle(initialValue = emptyList())
     val openPollCount = polls.count { !it.poll.closed }
@@ -201,6 +211,8 @@ fun ChatScreen(
             if (!latestReadOnly) {
                 val draft = latestText
                 vault.launch { store.setDraft(conversationId, draft) }
+                // 离开聊天页：静默更新与这位 AI 的人物画像与共同记忆摘要
+                vault.launch { vault.ai.onConversationLeft(me.id, conversationId) }
             }
             player.stop()
             recorder.cancel()

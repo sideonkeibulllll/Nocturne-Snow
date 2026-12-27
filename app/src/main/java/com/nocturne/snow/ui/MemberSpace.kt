@@ -1,7 +1,9 @@
 package com.nocturne.snow.ui
 
+import android.Manifest
 import android.app.Activity
 import android.app.KeyguardManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -102,8 +104,55 @@ fun MemberSpace(
     val members by vault.members.collectAsStateWithLifecycle()
     // 外部分享进来的图片：选好收件人之前一直挂着，盖在所有页面之上
     val pendingShare by vault.pendingShare.collectAsStateWithLifecycle()
+    // 点击 AI 通知后的跳转目标：只有当前醒着的是接收者才直接进这段聊天，否则只打开应用
+    val pendingOpenChat by vault.pendingOpenChat.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val toast = LocalToast.current
+
+    // 首次真正需要发通知时请求一次系统通知权限；拒绝后不再反复弹
+    val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && vault.shouldRequestNotificationPermission()) {
+            vault.markNotificationPermissionAsked()
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    LaunchedEffect(pendingOpenChat, member.id) {
+        val target = pendingOpenChat ?: return@LaunchedEffect
+        vault.consumeOpenAiChat()
+        if (member.isAi || target.humanMemberId != member.id) return@LaunchedEffect
+        // 点完通知清掉这条通知（即使聊天页本来就开着）
+        com.nocturne.snow.data.NotificationHelper.cancelAiMessage(context, target.aiMemberId, target.humanMemberId)
+        archiveOpen = false
+        searchOpen = false
+        selfProfile = false
+        settingsOpen = false
+        aiSettingsOpen = false
+        keptOpen = false
+        contactProfileId = null
+        groupChatId = null
+        pendingGroupHighlight = null
+        pendingGroupPolls = false
+        panel = false
+        groupCreating = false
+        editor = null
+        tab = 0
+        vault.launch {
+            val contact = runCatching { store.contactByMemberId(target.aiMemberId) }.getOrNull()
+            val convId = contact?.let { runCatching { store.conversationWith(it.id) }.getOrNull() } ?: -1L
+            val archived = if (convId > 0) runCatching { store.isConversationArchived(convId) }.getOrDefault(false) else false
+            withContext(Dispatchers.Main) {
+                if (convId > 0) {
+                    pendingChatHighlight = null
+                    chatReadOnly = archived
+                    chatId = convId
+                } else {
+                    toast("没能打开这段对话")
+                }
+            }
+        }
+    }
 
     // 有外部分享进来时先收起正在编辑的弹窗，让「发给谁」浮在最上面
     LaunchedEffect(pendingShare) {
