@@ -88,8 +88,6 @@ fun MemberSpace(
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
     // 解包查看已删除的文字（全屏，从设置页滑入）
     var keptOpen by rememberSaveable { mutableStateOf(false) }
-    // 朋友圈页（全屏，从「我」页入口滑入）
-    var momentsOpen by rememberSaveable { mutableStateOf(false) }
     var contactProfileId by rememberSaveable { mutableStateOf<Long?>(null) }
     var lastContactProfileId by remember { mutableStateOf<Long?>(null) }
     var panel by remember { mutableStateOf(false) }
@@ -177,6 +175,12 @@ fun MemberSpace(
                         onNewContact = { editor = EditorRequest.NewContact },
                         onEditContact = { editor = EditorRequest.EditContact(it) },
                     )
+                    2 -> MomentsTab(
+                        vault = vault,
+                        member = member,
+                        members = members,
+                        store = store,
+                    )
                     else -> SelfTab(
                         vault = vault,
                         member = member,
@@ -187,7 +191,7 @@ fun MemberSpace(
                         onEditSelf = { editor = EditorRequest.EditMember(member) },
                         onNewMember = { editor = EditorRequest.NewMember },
                         onOpenSettings = { settingsOpen = true },
-                        onOpenMoments = { momentsOpen = true },
+                        onOpenMoments = { tab = 2 },
                     )
                 }
             }
@@ -381,20 +385,6 @@ fun MemberSpace(
         KeptScreen(
             vault = vault,
             onBack = { keptOpen = false },
-        )
-    }
-
-    // 朋友圈页：从「我」页入口滑入，盖住标签页
-    AnimatedVisibility(
-        visible = momentsOpen,
-        enter = slideInHorizontally(tween(380, easing = QEase.emphasized)) { it } + fadeIn(tween(200)),
-        exit = slideOutHorizontally(tween(220, easing = QEase.accel)) { it } + fadeOut(tween(160)),
-        modifier = Modifier.fillMaxSize(),
-    ) {
-        MomentsScreen(
-            member = member,
-            store = store,
-            onBack = { momentsOpen = false },
         )
     }
 
@@ -655,7 +645,6 @@ fun MemberSpace(
                     selfProfile = false
                     settingsOpen = false
                     keptOpen = false
-                    momentsOpen = false
                     contactProfileId = null
                     groupChatId = null
                     pendingChatHighlight = null
@@ -698,7 +687,12 @@ sealed interface EditorRequest {
 @Composable
 private fun BottomBar(selected: Int, onSelect: (Int) -> Unit) {
     val q = LocalQ.current
-    val items = listOf("会话" to QIcons.message, "通讯录" to QIcons.person, "我" to QIcons.moon)
+    val items = listOf(
+        "会话" to QIcons.message,
+        "通讯录" to QIcons.person,
+        "朋友圈" to QIcons.moments,
+        "我" to QIcons.moon,
+    )
     Row(
         Modifier
             .fillMaxWidth()
@@ -732,11 +726,11 @@ private fun TabIcon(icon: ImageVector, label: String, on: Boolean) {
         Modifier
             .clip(CircleShape)
             .background(if (on) q.soft else androidx.compose.ui.graphics.Color.Transparent)
-            .padding(horizontal = 16.dp, vertical = 4.dp),
+            .padding(horizontal = 12.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp),
+        horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(5.dp),
     ) {
-        Icon(icon, contentDescription = label, tint = color, modifier = Modifier.size(20.dp))
+        Icon(icon, contentDescription = label, tint = color, modifier = Modifier.size(19.dp))
         Text(label, style = QType.label, color = color)
     }
 }

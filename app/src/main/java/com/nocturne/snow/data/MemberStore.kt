@@ -1174,6 +1174,17 @@ class MemberStore(
 
     /* ------------------------------------------------------------------ 朋友圈 */
 
+    /** 旧朋友圈数据快照（只读，不删旧表），供升级后一次性迁入共享朋友圈。 */
+    suspend fun legacyMomentsSnapshot(): LegacyMomentsSnapshot =
+        LegacyMomentsSnapshot(
+            moments = moments.allMoments(),
+            likes = moments.allLikes(),
+            comments = moments.allComments(),
+        )
+
+    /** 当前成员世界里的全部联系人快照，迁移旧朋友圈时解析身份用。 */
+    suspend fun allContacts(): List<Contact> = contacts.all()
+
     /** 观察当前成员世界里的全部动态（时间倒序），每条带按时间排列的点赞与评论。 */
     fun observeMoments(): Flow<List<MomentView>> = combine(
         moments.observeAll(),

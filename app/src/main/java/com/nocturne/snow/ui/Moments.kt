@@ -1,6 +1,5 @@
 package com.nocturne.snow.ui
 
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -21,8 +20,8 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -30,6 +29,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -39,6 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,9 +64,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nocturne.snow.data.Contact
 import com.nocturne.snow.data.Member
 import com.nocturne.snow.data.MemberStore
-import com.nocturne.snow.data.Moment
-import com.nocturne.snow.data.MomentComment
-import com.nocturne.snow.data.MomentView
+import com.nocturne.snow.data.MemberTag
+import com.nocturne.snow.data.MemberTagLink
+import com.nocturne.snow.data.SharedMoment
+import com.nocturne.snow.data.SharedMomentComment
+import com.nocturne.snow.data.SharedMomentLike
+import com.nocturne.snow.data.SharedMomentView
+import com.nocturne.snow.data.Vault
 import com.nocturne.snow.media.ImageStore
 import com.nocturne.snow.theme.LocalQ
 import com.nocturne.snow.theme.QIcons
@@ -74,36 +79,52 @@ import kotlinx.coroutines.launch
 import java.io.File
 
 /* ----------------------------------------------------------------------------
- * 朋友圈页：只属于当前醒着的成员自己的世界，不跨成员共享
+ * 朋友圈标签页：动态存在 system.db 的共享表里，按可见范围跨成员展示；
+ * 顶栏可以管理成员标签，发布时可以选公开 / 部分可见 / 仅自己。
  * ------------------------------------------------------------------------- */
 
 @Composable
-fun MomentsScreen(
+fun MomentsTab(
+    vault: Vault,
     member: Member,
+    members: List<Member>,
     store: MemberStore,
-    onBack: () -> Unit,
 ) {
     val q = LocalQ.current
     val toast = LocalToast.current
     val scope = rememberCoroutineScope()
     val contacts by store.observeContacts().collectAsStateWithLifecycle(initialValue = emptyList())
-    val moments by store.observeMoments().collectAsStateWithLifecycle(initialValue = emptyList())
+    val feed by remember(member.id) { vault.observeMomentFeed(member.id) }
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val tags by remember { vault.observeMemberTags() }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val tagLinks by remember { vault.observeMemberTagLinks() }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val membersMap = remember(members) { members.associateBy { it.id } }
     val contactMap = remember(contacts) { contacts.associateBy { it.id } }
     val now = System.currentTimeMillis()
 
     var composerOpen by rememberSaveable { mutableStateOf(false) }
-    var actionsFor by remember { mutableStateOf<MomentView?>(null) }
-    var confirmDelete by remember { mutableStateOf<MomentView?>(null) }
-    var confirmDeleteComment by remember { mutableStateOf<MomentComment?>(null) }
+    var tagManagerOpen by rememberSaveable { mutableStateOf(false) }
+    var actionsFor by remember { mutableStateOf<SharedMomentView?>(null) }
+    var confirmDelete by remember { mutableStateOf<SharedMomentView?>(null) }
+    var confirmDeleteComment by remember { mutableStateOf<SharedMomentComment?>(null) }
     var likePickerFor by remember { mutableStateOf<Long?>(null) }
     var commentingId by remember { mutableStateOf<Long?>(null) }
     var commentText by remember { mutableStateOf("") }
     var commentAuthor by remember { mutableStateOf<Long?>(null) }
     var commentAuthorPicker by remember { mutableStateOf(false) }
     var submittingComment by remember { mutableStateOf(false) }
+    var likeBusy by remember { mutableStateOf(false) }
     var viewerFile by remember { mutableStateOf<File?>(null) }
-
-    BackHandler { onBack() }
+    val listState = rememberLazyListState()
+    var pendingScrollTop by remember { mutableStateOf(false) }
+    val feedSize = feed.size
+    // 发布成功后等新动态出现在列表顶部，再滚回顶部让它置顶可见
+    LaunchedEffect(feedSize) {
+        if (pendingScrollTop) {
+            if (feed.isNotEmpty()) listState.scrollToItem(0)
+            pendingScrollTop = false
+        }
+    }
 
     fun submitComment(momentId: Long) {
         if (submittingComment) return
@@ -114,7 +135,7 @@ fun MomentsScreen(
         }
         submittingComment = true
         scope.launch {
-            val id = runCatching { store.addMomentComment(momentId, commentAuthor, clean) }.getOrNull()
+            val id = runCatching { vault.addSharedMomentComment(momentId, commentAuthor, clean) }.getOrNull()
             submittingComment = false
             if (id != null && id > 0L) {
                 commentText = ""
@@ -130,23 +151,31 @@ fun MomentsScreen(
                 .fillMaxSize()
                 .background(q.bg)
                 .statusBarsPadding()
-                .navigationBarsPadding()
                 .imePadding(),
         ) {
-            // 顶栏：返回 + 标题 + 发布
+            // 顶栏：标题 + 标签 + 发布
             Row(
-                Modifier.fillMaxWidth().height(64.dp).padding(start = 4.dp, end = 12.dp),
+                Modifier.fillMaxWidth().height(64.dp).padding(start = 16.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                QIconButton(QIcons.arrowLeft, onBack, contentDescription = "返回")
-                Column(Modifier.weight(1f).padding(start = 4.dp)) {
-                    Text("朋友圈", style = QType.h3, color = q.ink)
+                Column(Modifier.weight(1f)) {
+                    Text("朋友圈", style = QType.h2, color = q.ink)
                     Text(
-                        "${member.name} 的世界 · 共 ${moments.size} 条动态",
+                        "${member.name} 的世界 · 共 ${feed.size} 条动态",
                         style = QType.monoSmall,
                         color = q.inkFaint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
+                QButton(
+                    "标签",
+                    { tagManagerOpen = true },
+                    variant = BtnVariant.Tonal,
+                    size = BtnSize.Sm,
+                    icon = QIcons.tag,
+                )
+                Spacer(Modifier.width(8.dp))
                 QButton(
                     "发布",
                     { composerOpen = true },
@@ -156,27 +185,29 @@ fun MomentsScreen(
                 )
             }
 
-            if (moments.isEmpty()) {
+            if (feed.isEmpty()) {
                 EmptyState(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     icon = QIcons.moments,
                     title = "这里还没有动态",
-                    desc = "记下此刻的一点心情，也可以以通讯录里某位联系人的身份发一条。",
+                    desc = "记下此刻的一点心情，也可以以通讯录里某位联系人的身份发一条；公开的动态所有成员都能看到。",
                     action = "发布第一条",
                     onAction = { composerOpen = true },
                 )
             } else {
                 LazyColumn(
                     Modifier.weight(1f).fillMaxWidth(),
+                    state = listState,
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    items(moments, key = { it.moment.id }) { mv ->
+                    items(feed, key = { it.moment.id }) { mv ->
                         MomentCard(
                             mv = mv,
                             me = member,
-                            contacts = contactMap,
-                            store = store,
+                            membersMap = membersMap,
+                            contactMap = contactMap,
+                            vault = vault,
                             now = now,
                             commenting = commentingId == mv.moment.id,
                             commentText = commentText,
@@ -195,8 +226,12 @@ fun MomentsScreen(
                             onOpenCommentAuthor = { commentAuthorPicker = true },
                             onSubmitComment = { submitComment(mv.moment.id) },
                             onLikeAsMe = {
-                                scope.launch {
-                                    runCatching { store.toggleMomentLike(mv.moment.id, null) }
+                                if (!likeBusy) {
+                                    likeBusy = true
+                                    scope.launch {
+                                        runCatching { vault.toggleSharedMomentLike(mv.moment.id, null) }
+                                        likeBusy = false
+                                    }
                                 }
                             },
                             onOpenLikePicker = { likePickerFor = mv.moment.id },
@@ -211,10 +246,23 @@ fun MomentsScreen(
 
         if (composerOpen) {
             MomentComposer(
+                vault = vault,
                 me = member,
+                members = members,
+                tags = tags,
                 contacts = contacts,
-                store = store,
+                onPublished = { pendingScrollTop = true },
                 onClose = { composerOpen = false },
+            )
+        }
+
+        if (tagManagerOpen) {
+            TagManagerSheet(
+                vault = vault,
+                members = members,
+                tags = tags,
+                links = tagLinks,
+                onDismiss = { tagManagerOpen = false },
             )
         }
 
@@ -223,7 +271,7 @@ fun MomentsScreen(
             QSheet(
                 onDismiss = { actionsFor = null },
                 title = "这条动态",
-                subtitle = authorName(target.moment.authorContactId, contactMap) +
+                subtitle = momentAuthorDisplay(target.moment, member, membersMap, contactMap).name +
                     " · " + TimeText.momentLabel(target.moment.createdAt, now),
             ) {
                 QButton(
@@ -247,36 +295,52 @@ fun MomentsScreen(
 
         // 以谁的身份点赞
         likePickerFor?.let { momentId ->
-            val current = moments.firstOrNull { it.moment.id == momentId }
+            val current = feed.firstOrNull { it.moment.id == momentId }
             if (current == null) {
                 LaunchedEffect(momentId) { likePickerFor = null }
             } else {
-                val liked = current.likes.map { it.authorContactId }.toSet()
+                val likedKeys = current.likes.map { it.actorKey }.toSet()
                 QSheet(
                     onDismiss = { likePickerFor = null },
                     title = "以谁的身份点赞",
-                    subtitle = "点一下切换赞或取消，可以用几个身份同时赞同一条动态。",
+                    subtitle = "点一下切换赞或取消，可以用几个身份同时赞同一条动态；同一身份只能赞一次。",
                 ) {
-                    PickerIdentityRow(
+                    SelectRow(
                         name = "我",
                         tint = member.tint,
-                        role = "此刻醒着",
+                        role = "此刻醒着 · ${member.name}",
                         avatar = member.avatar,
-                        selected = null in liked,
+                        selected = memberActorKey(member.id) in likedKeys,
+                        selectedDesc = "已赞",
+                        unselectedDesc = "未赞",
                         onClick = {
-                            scope.launch { runCatching { store.toggleMomentLike(momentId, null) } }
+                            if (!likeBusy) {
+                                likeBusy = true
+                                scope.launch {
+                                    runCatching { vault.toggleSharedMomentLike(momentId, null) }
+                                    likeBusy = false
+                                }
+                            }
                         },
                     )
                     Spacer(Modifier.height(6.dp))
                     contacts.forEach { c ->
-                        PickerIdentityRow(
+                        SelectRow(
                             name = c.name,
                             tint = c.tint,
                             role = if (c.memberId != null) "同住成员" else "联系人",
                             avatar = c.avatar,
-                            selected = c.id in liked,
+                            selected = contactActorKey(member.id, c) in likedKeys,
+                            selectedDesc = "已赞",
+                            unselectedDesc = "未赞",
                             onClick = {
-                                scope.launch { runCatching { store.toggleMomentLike(momentId, c.id) } }
+                                if (!likeBusy) {
+                                    likeBusy = true
+                                    scope.launch {
+                                        runCatching { vault.toggleSharedMomentLike(momentId, c.id) }
+                                        likeBusy = false
+                                    }
+                                }
                             },
                         )
                         Spacer(Modifier.height(6.dp))
@@ -298,10 +362,10 @@ fun MomentsScreen(
                 title = "以谁的身份评论",
                 subtitle = "选一个身份写下这条评论。",
             ) {
-                PickerIdentityRow(
+                SelectRow(
                     name = "我",
                     tint = member.tint,
-                    role = "此刻醒着",
+                    role = "此刻醒着 · ${member.name}",
                     avatar = member.avatar,
                     selected = commentAuthor == null,
                     onClick = {
@@ -311,7 +375,7 @@ fun MomentsScreen(
                 )
                 Spacer(Modifier.height(6.dp))
                 contacts.forEach { c ->
-                    PickerIdentityRow(
+                    SelectRow(
                         name = c.name,
                         tint = c.tint,
                         role = if (c.memberId != null) "同住成员" else "联系人",
@@ -337,7 +401,7 @@ fun MomentsScreen(
             confirmText = "删除",
             onConfirm = {
                 scope.launch {
-                    runCatching { store.deleteMoment(id) }
+                    runCatching { vault.deleteSharedMoment(id) }
                     toast("动态已删除")
                 }
             },
@@ -347,12 +411,13 @@ fun MomentsScreen(
 
     // 删除评论二次确认
     confirmDeleteComment?.let { target ->
+        val author = commentActorDisplay(target, member, membersMap, contactMap)
         ConfirmDialog(
             title = "删除这条评论？",
-            body = "「${authorName(target.authorContactId, contactMap)}」的这条评论会从动态里消失，无法恢复。",
+            body = "「${author.name}」的这条评论会从动态里消失，无法恢复。",
             confirmText = "删除",
             onConfirm = {
-                scope.launch { runCatching { store.deleteMomentComment(target.id) } }
+                scope.launch { runCatching { vault.deleteSharedMomentComment(target.id) } }
             },
             onDismiss = { confirmDeleteComment = null },
         )
@@ -369,10 +434,11 @@ fun MomentsScreen(
 
 @Composable
 private fun MomentCard(
-    mv: MomentView,
+    mv: SharedMomentView,
     me: Member,
-    contacts: Map<Long, Contact>,
-    store: MemberStore,
+    membersMap: Map<Long, Member>,
+    contactMap: Map<Long, Contact>,
+    vault: Vault,
     now: Long,
     commenting: Boolean,
     commentText: String,
@@ -386,21 +452,19 @@ private fun MomentCard(
     onOpenLikePicker: () -> Unit,
     onOpenActions: () -> Unit,
     onOpenImage: (File) -> Unit,
-    onLongPressComment: (MomentComment) -> Unit,
+    onLongPressComment: (SharedMomentComment) -> Unit,
 ) {
     val q = LocalQ.current
-    val name = authorName(mv.moment.authorContactId, contacts)
-    val tint = authorTint(mv.moment.authorContactId, me, contacts)
-    val avatar = authorAvatar(mv.moment.authorContactId, me, contacts)
+    val author = momentAuthorDisplay(mv.moment, me, membersMap, contactMap)
     val media = mv.mediaNames
-    val likedByMe = mv.likes.any { it.authorContactId == null }
+    val likedByMe = mv.likes.any { it.actorKey == memberActorKey(me.id) }
 
     Panel(Modifier.fillMaxWidth(), padding = 14.dp) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Avatar(name, tint, 40.dp, avatar = avatar)
+            Avatar(author.name, author.tint, 40.dp, avatar = author.avatar)
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
-                Text(name, style = QType.sub, color = q.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(author.name, style = QType.sub, color = q.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
                     TimeText.momentLabel(mv.moment.createdAt, now),
                     style = QType.monoSmall,
@@ -429,7 +493,7 @@ private fun MomentCard(
 
         if (media.isNotEmpty()) {
             MomentImages(
-                store = store,
+                vault = vault,
                 names = media,
                 onOpen = onOpenImage,
                 modifier = Modifier.padding(top = 10.dp),
@@ -462,7 +526,7 @@ private fun MomentCard(
             )
         }
 
-        // 点赞行：心形 + 点赞人名字
+        // 点赞行：心形 + 点赞人名字（成员用实时资料，普通联系人用快照）
         if (mv.likes.isNotEmpty()) {
             Row(
                 Modifier.fillMaxWidth().padding(top = 6.dp),
@@ -471,7 +535,7 @@ private fun MomentCard(
             ) {
                 Icon(QIcons.heart, contentDescription = "点赞", tint = q.primary, modifier = Modifier.size(13.dp))
                 Text(
-                    mv.likes.joinToString("、") { authorName(it.authorContactId, contacts) },
+                    mv.likes.joinToString("、") { likeActorDisplay(it, me, membersMap, contactMap).name },
                     style = QType.small,
                     color = q.inkSoft,
                 )
@@ -492,7 +556,9 @@ private fun MomentCard(
                 mv.comments.forEach { comment ->
                     CommentRow(
                         comment = comment,
-                        contacts = contacts,
+                        me = me,
+                        membersMap = membersMap,
+                        contactMap = contactMap,
                         onLongPress = { onLongPressComment(comment) },
                     )
                 }
@@ -501,9 +567,7 @@ private fun MomentCard(
 
         // 评论输入行
         if (commenting) {
-            val cName = authorName(commentAuthor, contacts)
-            val cTint = authorTint(commentAuthor, me, contacts)
-            val cAvatar = authorAvatar(commentAuthor, me, contacts)
+            val identity = identityDisplay(commentAuthor, me, contactMap)
             Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
                 Row(
                     Modifier.fillMaxWidth(),
@@ -520,9 +584,9 @@ private fun MomentCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        Avatar(cName, cTint, 20.dp, avatar = cAvatar)
+                        Avatar(identity.name, identity.tint, 20.dp, avatar = identity.avatar)
                         Text(
-                            cName,
+                            identity.name,
                             style = QType.label,
                             color = q.ink,
                             maxLines = 1,
@@ -540,7 +604,7 @@ private fun MomentCard(
                         value = commentText,
                         onValueChange = onCommentTextChange,
                         modifier = Modifier.weight(1f),
-                        placeholder = "以「$cName」的身份评论…",
+                        placeholder = "以「${identity.name}」的身份评论…",
                         trailing = {
                             QIconButton(
                                 QIcons.send,
@@ -585,12 +649,14 @@ private fun MomentAction(icon: ImageVector, label: String, active: Boolean, onCl
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CommentRow(
-    comment: MomentComment,
-    contacts: Map<Long, Contact>,
+    comment: SharedMomentComment,
+    me: Member,
+    membersMap: Map<Long, Member>,
+    contactMap: Map<Long, Contact>,
     onLongPress: () -> Unit,
 ) {
     val q = LocalQ.current
-    val name = authorName(comment.authorContactId, contacts)
+    val name = commentActorDisplay(comment, me, membersMap, contactMap).name
     Text(
         buildAnnotatedString {
             withStyle(SpanStyle(color = q.ink, fontWeight = FontWeight.SemiBold)) {
@@ -608,17 +674,19 @@ private fun CommentRow(
     )
 }
 
-/** 动态图片：1 张用 4:3 大图，2～9 张三列网格。 */
+/** 动态图片：1 张用 4:3 大图，2～9 张三列网格；文件在共享目录 filesDir/moments/ 下。 */
 @Composable
 private fun MomentImages(
-    store: MemberStore,
+    vault: Vault,
     names: List<String>,
     onOpen: (File) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val q = LocalQ.current
-    if (names.size == 1) {
-        val file = store.mediaFile(names.first())
+    val files = remember(names) { names.mapNotNull { vault.sharedMomentFile(it) } }
+    if (files.isEmpty()) return
+    if (files.size == 1) {
+        val file = files.first()
         val bmp by rememberBitmap(file)
         Box(
             modifier
@@ -641,10 +709,9 @@ private fun MomentImages(
     } else {
         val shape = RoundedCornerShape(10.dp)
         Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            names.chunked(3).forEach { rowNames ->
+            files.chunked(3).forEach { rowFiles ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    rowNames.forEachIndexed { index, name ->
-                        val file = store.mediaFile(name)
+                    rowFiles.forEachIndexed { index, file ->
                         val bmp by rememberBitmap(file)
                         Box(
                             Modifier
@@ -665,7 +732,7 @@ private fun MomentImages(
                             }
                         }
                     }
-                    repeat(3 - rowNames.size) { Spacer(Modifier.weight(1f)) }
+                    repeat(3 - rowFiles.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
         }
@@ -678,9 +745,12 @@ private fun MomentImages(
 
 @Composable
 private fun MomentComposer(
+    vault: Vault,
     me: Member,
+    members: List<Member>,
+    tags: List<MemberTag>,
     contacts: List<Contact>,
-    store: MemberStore,
+    onPublished: () -> Unit,
     onClose: () -> Unit,
 ) {
     val q = LocalQ.current
@@ -689,6 +759,9 @@ private fun MomentComposer(
     val scope = rememberCoroutineScope()
     var text by rememberSaveable { mutableStateOf("") }
     var author by rememberSaveable { mutableStateOf<Long?>(null) }
+    var visibilityIndex by rememberSaveable { mutableIntStateOf(0) }
+    val selectedTagIds = remember { mutableStateListOf<Long>() }
+    val selectedMemberIds = remember { mutableStateListOf<Long>() }
     val images = remember { mutableStateListOf<File>() }
     var importing by remember { mutableStateOf(false) }
     var publishing by remember { mutableStateOf(false) }
@@ -703,18 +776,23 @@ private fun MomentComposer(
         val id = author
         if (id != null && contacts.none { it.id == id }) author = null
     }
+    // 标签被删掉后从已选里移除
+    LaunchedEffect(tags) {
+        val alive = tags.map { it.id }.toSet()
+        selectedTagIds.retainAll(alive)
+    }
 
     val picker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(Moment.MAX_MEDIA),
+        ActivityResultContracts.PickMultipleVisualMedia(SharedMoment.MAX_MEDIA),
     ) { uris ->
         if (uris.isNotEmpty()) {
             scope.launch {
                 importing = true
-                val remaining = Moment.MAX_MEDIA - images.size
-                if (uris.size > remaining) toast("最多只能放 ${Moment.MAX_MEDIA} 张图片，多出的已略过")
+                val remaining = SharedMoment.MAX_MEDIA - images.size
+                if (uris.size > remaining) toast("最多只能放 ${SharedMoment.MAX_MEDIA} 张图片，多出的已略过")
                 var failed = 0
                 uris.take(remaining.coerceAtLeast(0)).forEach { uri ->
-                    if (images.size < Moment.MAX_MEDIA) {
+                    if (images.size < SharedMoment.MAX_MEDIA) {
                         val file = runCatching { ImageStore.import(context, uri) }.getOrNull()
                         if (file != null) images += file else failed++
                     }
@@ -723,6 +801,12 @@ private fun MomentComposer(
                 if (failed > 0) toast("有 $failed 张图片没能读取")
             }
         }
+    }
+
+    val visibility = when (visibilityIndex) {
+        1 -> SharedMoment.VISIBILITY_SELECTED
+        2 -> SharedMoment.VISIBILITY_PRIVATE
+        else -> SharedMoment.VISIBILITY_PUBLIC
     }
 
     fun submit() {
@@ -735,15 +819,29 @@ private fun MomentComposer(
             toast("写点文字或选一张图片再发布")
             return
         }
+        if (visibility == SharedMoment.VISIBILITY_SELECTED && selectedTagIds.isEmpty() && selectedMemberIds.isEmpty()) {
+            toast("部分可见至少要选一位成员或一个标签")
+            return
+        }
         publishing = true
         val files = images.toList()
         scope.launch {
-            val id = runCatching { store.publishMoment(author, text, files) }.getOrNull()
+            val id = runCatching {
+                vault.publishSharedMoment(
+                    authorContactId = author,
+                    text = text,
+                    imageFiles = files,
+                    visibility = visibility,
+                    visibleTagIds = selectedTagIds.toList(),
+                    visibleMemberIds = selectedMemberIds.toList(),
+                )
+            }.getOrNull()
             publishing = false
             if (id != null && id > 0L) {
                 files.forEach { runCatching { it.delete() } }
                 images.clear()
                 toast("已发布")
+                onPublished()
                 onClose()
             } else {
                 toast("没能发布，请再试一次")
@@ -752,11 +850,22 @@ private fun MomentComposer(
     }
 
     val authorLabel = if (author == null) "我" else contacts.firstOrNull { it.id == author }?.name ?: "已离开的成员"
+    val visibilitySummary = when (visibilityIndex) {
+        1 -> {
+            val parts = buildList {
+                if (selectedTagIds.isNotEmpty()) add("${selectedTagIds.size} 个标签")
+                if (selectedMemberIds.isNotEmpty()) add("${selectedMemberIds.size} 位成员")
+            }
+            if (parts.isEmpty()) "部分可见 · 尚未选择" else "部分可见 · ${parts.joinToString("、")}"
+        }
+        2 -> "仅自己"
+        else -> "公开"
+    }
 
     QSheet(
         onDismiss = onClose,
         title = "发布动态",
-        subtitle = "文字和图片不能同时为空，最多 ${Moment.MAX_MEDIA} 张图片。",
+        subtitle = "文字和图片不能同时为空，最多 ${SharedMoment.MAX_MEDIA} 张图片。",
     ) {
         Text("以谁的身份发布", style = QType.label, color = q.inkSoft)
         Row(
@@ -790,6 +899,74 @@ private fun MomentComposer(
             modifier = Modifier.padding(top = 2.dp, bottom = 10.dp),
         )
 
+        // 可见范围：公开 / 部分可见 / 仅自己
+        Text("可见范围", style = QType.label, color = q.inkSoft)
+        Spacer(Modifier.height(6.dp))
+        Segmented(
+            options = listOf("公开", "部分可见", "仅自己"),
+            selected = visibilityIndex,
+            onSelect = { visibilityIndex = it },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Text(
+            "当前可见范围：$visibilitySummary",
+            style = QType.small,
+            color = q.primary,
+            modifier = Modifier.padding(top = 6.dp),
+        )
+        if (visibility == SharedMoment.VISIBILITY_SELECTED) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(q.surfaceLow)
+                    .padding(10.dp),
+            ) {
+                Text("按标签选择", style = QType.label, color = q.inkSoft)
+                if (tags.isEmpty()) {
+                    Text(
+                        "还没有标签，可以先到朋友圈顶栏的「标签」里新建。",
+                        style = QType.small,
+                        color = q.inkFaint,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                } else {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(top = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        tags.forEach { tag ->
+                            val on = tag.id in selectedTagIds
+                            QChip(
+                                text = tag.name,
+                                selected = on,
+                                onClick = { if (on) selectedTagIds.remove(tag.id) else selectedTagIds.add(tag.id) },
+                            )
+                        }
+                    }
+                }
+                Text("按成员选择", style = QType.label, color = q.inkSoft, modifier = Modifier.padding(top = 10.dp))
+                Spacer(Modifier.height(4.dp))
+                members.forEach { m ->
+                    val on = m.id in selectedMemberIds
+                    SelectRow(
+                        name = m.name,
+                        tint = m.tint,
+                        role = if (m.id == me.id) "此刻醒着" else "同住成员",
+                        avatar = m.avatar,
+                        selected = on,
+                        onClick = { if (on) selectedMemberIds.remove(m.id) else selectedMemberIds.add(m.id) },
+                    )
+                    Spacer(Modifier.height(6.dp))
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+
         QField(
             value = text,
             onValueChange = { text = it },
@@ -800,7 +977,7 @@ private fun MomentComposer(
         )
 
         // 已选图片预览（最多 9 张，可移除）
-        val totalCells = images.size + if (images.size < Moment.MAX_MEDIA) 1 else 0
+        val totalCells = images.size + if (images.size < SharedMoment.MAX_MEDIA) 1 else 0
         val rows = (totalCells + 2) / 3
         Column(
             Modifier.fillMaxWidth().padding(top = 10.dp),
@@ -870,7 +1047,7 @@ private fun MomentComposer(
                                             modifier = Modifier.size(22.dp),
                                         )
                                         Text(
-                                            if (importing) "处理中…" else "${images.size}/${Moment.MAX_MEDIA}",
+                                            if (importing) "处理中…" else "${images.size}/${SharedMoment.MAX_MEDIA}",
                                             style = QType.label,
                                             color = q.inkFaint,
                                             modifier = Modifier.padding(top = 4.dp),
@@ -938,11 +1115,216 @@ private fun IdentityAvatar(name: String, tint: String, avatar: String = "", sele
 }
 
 /* ----------------------------------------------------------------------------
- * 身份选择行（点赞 / 评论）
+ * 成员标签管理面板：所有成员共享同一套标签，可新建 / 删除 / 勾选成员
  * ------------------------------------------------------------------------- */
 
 @Composable
-private fun PickerIdentityRow(name: String, tint: String, role: String, avatar: String = "", selected: Boolean, onClick: () -> Unit) {
+private fun TagManagerSheet(
+    vault: Vault,
+    members: List<Member>,
+    tags: List<MemberTag>,
+    links: List<MemberTagLink>,
+    onDismiss: () -> Unit,
+) {
+    val q = LocalQ.current
+    val toast = LocalToast.current
+    val scope = rememberCoroutineScope()
+    var newName by rememberSaveable { mutableStateOf("") }
+    var creating by remember { mutableStateOf(false) }
+    var editingTagId by rememberSaveable { mutableStateOf(-1L) }
+    var confirmDelete by remember { mutableStateOf<MemberTag?>(null) }
+    val linkedByTag = remember(links) { links.groupBy({ it.tagId }, { it.memberId }) }
+
+    fun createTag() {
+        if (creating) return
+        val clean = newName.trim()
+        if (clean.isEmpty()) {
+            toast("标签名不能为空")
+            return
+        }
+        if (tags.any { it.name == clean }) {
+            toast("已有同名标签")
+            return
+        }
+        creating = true
+        scope.launch {
+            val id = runCatching { vault.createMemberTag(clean) }.getOrNull()
+            creating = false
+            if (id != null && id > 0L) {
+                newName = ""
+                toast("标签「$clean」已建好")
+            } else {
+                toast("已有同名标签或写入失败")
+            }
+        }
+    }
+
+    QSheet(
+        onDismiss = onDismiss,
+        title = "成员标签",
+        subtitle = "给成员打标签，发朋友圈时可以把可见范围限定给某个标签里的成员；标签在所有成员之间共享。",
+    ) {
+        val editing = tags.firstOrNull { it.id == editingTagId }
+        if (editing != null) {
+            val linked = linkedByTag[editing.id].orEmpty().toSet()
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                QButton(
+                    "返回",
+                    { editingTagId = -1L },
+                    variant = BtnVariant.Tonal,
+                    size = BtnSize.Sm,
+                    icon = QIcons.arrowLeft,
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "「${editing.name}」",
+                        style = QType.sub,
+                        color = q.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text("已选 ${linked.size} 位成员", style = QType.small, color = q.inkFaint)
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            if (members.isEmpty()) {
+                Text("还没有成员", style = QType.small, color = q.inkFaint)
+            } else {
+                members.forEach { m ->
+                    val on = m.id in linked
+                    SelectRow(
+                        name = m.name,
+                        tint = m.tint,
+                        role = "成员",
+                        avatar = m.avatar,
+                        selected = on,
+                        onClick = {
+                            scope.launch {
+                                runCatching { vault.setMemberTag(editing.id, m.id, !on) }
+                            }
+                        },
+                    )
+                    Spacer(Modifier.height(6.dp))
+                }
+            }
+            QButton(
+                "完成",
+                { editingTagId = -1L },
+                variant = BtnVariant.Filled,
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+            )
+        } else {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                QField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    modifier = Modifier.weight(1f),
+                    placeholder = "新标签名称…",
+                )
+                QButton(
+                    if (creating) "新建中…" else "新建",
+                    { createTag() },
+                    variant = BtnVariant.Filled,
+                    size = BtnSize.Sm,
+                    enabled = !creating,
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+            if (tags.isEmpty()) {
+                Text(
+                    "还没有标签。新建一个标签，把成员加进去，发朋友圈时就能按标签选择可见范围。",
+                    style = QType.small,
+                    color = q.inkFaint,
+                    modifier = Modifier.padding(vertical = 8.dp),
+                )
+            } else {
+                tags.forEachIndexed { index, tag ->
+                    val count = linkedByTag[tag.id]?.size ?: 0
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { editingTagId = tag.id }
+                            .padding(horizontal = 4.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            Modifier.size(36.dp).clip(CircleShape).background(q.soft),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(QIcons.tag, contentDescription = null, tint = q.primary, modifier = Modifier.size(18.dp))
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(tag.name, style = QType.sub, color = q.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("$count 位成员", style = QType.small, color = q.inkFaint)
+                        }
+                        QIconButton(
+                            QIcons.close,
+                            { confirmDelete = tag },
+                            contentDescription = "删除标签 ${tag.name}",
+                            size = 32.dp,
+                            iconSize = 15.dp,
+                            tint = q.inkFaint,
+                        )
+                        Icon(
+                            QIcons.chevronRight,
+                            contentDescription = "管理标签成员",
+                            tint = q.inkFaint,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    if (index != tags.lastIndex) DividerLine()
+                }
+            }
+            QButton(
+                "完成",
+                onDismiss,
+                variant = BtnVariant.Tonal,
+                modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+            )
+        }
+    }
+
+    confirmDelete?.let { tag ->
+        val count = linkedByTag[tag.id]?.size ?: 0
+        ConfirmDialog(
+            title = "删除标签「${tag.name}」？",
+            body = "标签会被删除（当前 $count 位成员），成员本身不受影响；已经发出的动态仍然保留。",
+            confirmText = "删除",
+            onConfirm = {
+                scope.launch {
+                    runCatching { vault.deleteMemberTag(tag.id) }
+                    toast("标签已删除")
+                }
+                if (editingTagId == tag.id) editingTagId = -1L
+            },
+            onDismiss = { confirmDelete = null },
+        )
+    }
+}
+
+/* ----------------------------------------------------------------------------
+ * 身份选择行（点赞 / 评论 / 可见成员 / 标签成员）
+ * ------------------------------------------------------------------------- */
+
+@Composable
+private fun SelectRow(
+    name: String,
+    tint: String,
+    role: String,
+    avatar: String = "",
+    selected: Boolean,
+    onClick: () -> Unit,
+    selectedDesc: String = "已选",
+    unselectedDesc: String = "未选",
+) {
     val q = LocalQ.current
     val shape = RoundedCornerShape(16.dp)
     Row(
@@ -963,7 +1345,7 @@ private fun PickerIdentityRow(name: String, tint: String, role: String, avatar: 
         }
         Icon(
             if (selected) QIcons.check else QIcons.plus,
-            contentDescription = if (selected) "已赞" else "未赞",
+            contentDescription = if (selected) selectedDesc else unselectedDesc,
             tint = if (selected) q.primary else q.inkFaint,
             modifier = Modifier.size(18.dp),
         )
@@ -971,20 +1353,125 @@ private fun PickerIdentityRow(name: String, tint: String, role: String, avatar: 
 }
 
 /* ----------------------------------------------------------------------------
- * 作者解析：联系人被删掉后显示「已离开的成员」，不崩溃
+ * 作者 / 点赞人 / 评论人显示：成员用实时资料，普通联系人用快照；
+ * 在创建者自己的世界里，普通联系人还在的话用其实时资料；被删则回退「已离开的成员」。
  * ------------------------------------------------------------------------- */
 
-private fun authorName(contactId: Long?, contacts: Map<Long, Contact>): String = when {
-    contactId == null -> "我"
-    else -> contacts[contactId]?.name ?: "已离开的成员"
+private data class DisplayActor(val name: String, val tint: String, val avatar: String)
+
+private fun memberActorKey(memberId: Long): String = "m:$memberId"
+
+private fun contactActorKey(ownerMemberId: Long, contact: Contact): String =
+    contact.memberId?.let { "m:$it" } ?: "c:$ownerMemberId:${contact.id}"
+
+private fun resolveMemberActor(
+    actorMemberId: Long,
+    snapshotName: String,
+    snapshotTint: String,
+    snapshotAvatar: String,
+    members: Map<Long, Member>,
+): DisplayActor {
+    val live = members[actorMemberId]
+    if (live != null) return DisplayActor(live.name, live.tint, live.avatar)
+    return DisplayActor(
+        snapshotName.ifBlank { "已离开的成员" },
+        snapshotTint.ifBlank { "songyan" },
+        snapshotAvatar,
+    )
 }
 
-private fun authorTint(contactId: Long?, me: Member, contacts: Map<Long, Contact>): String = when {
-    contactId == null -> me.tint
-    else -> contacts[contactId]?.tint ?: "songyan"
+private fun momentAuthorDisplay(
+    moment: SharedMoment,
+    viewer: Member,
+    members: Map<Long, Member>,
+    contacts: Map<Long, Contact>,
+): DisplayActor {
+    val authorMemberId = moment.authorMemberId
+    if (authorMemberId != null) {
+        return resolveMemberActor(authorMemberId, moment.authorName, moment.authorTint, moment.authorAvatar, members)
+    }
+    if (moment.ownerMemberId == viewer.id) {
+        // 创建者自己的世界里，普通联系人还在的话用实时资料
+        val live = contacts.values.firstOrNull {
+            it.memberId == null && it.name == moment.authorName && it.tint == moment.authorTint
+        }
+        if (live != null) return DisplayActor(live.name, live.tint, live.avatar)
+    }
+    return DisplayActor(
+        moment.authorName.ifBlank { "已离开的成员" },
+        moment.authorTint.ifBlank { "songyan" },
+        moment.authorAvatar,
+    )
 }
 
-private fun authorAvatar(contactId: Long?, me: Member, contacts: Map<Long, Contact>): String = when {
-    contactId == null -> me.avatar
-    else -> contacts[contactId]?.avatar.orEmpty()
+private fun actorDisplay(
+    actorMemberId: Long?,
+    actorContactId: Long?,
+    actorOwnerMemberId: Long?,
+    name: String,
+    tint: String,
+    avatar: String,
+    viewer: Member,
+    members: Map<Long, Member>,
+    contacts: Map<Long, Contact>,
+): DisplayActor {
+    if (actorMemberId != null) {
+        return resolveMemberActor(actorMemberId, name, tint, avatar, members)
+    }
+    if (actorContactId != null && actorOwnerMemberId == viewer.id) {
+        val live = contacts[actorContactId]
+        if (live != null) {
+            val memberId = live.memberId
+            if (memberId != null) {
+                val m = members[memberId]
+                if (m != null) return DisplayActor(m.name, m.tint, m.avatar)
+            } else {
+                return DisplayActor(live.name, live.tint, live.avatar)
+            }
+        }
+    }
+    return DisplayActor(name.ifBlank { "已离开的成员" }, tint.ifBlank { "songyan" }, avatar)
 }
+
+private fun likeActorDisplay(
+    like: SharedMomentLike,
+    viewer: Member,
+    members: Map<Long, Member>,
+    contacts: Map<Long, Contact>,
+): DisplayActor = actorDisplay(
+    actorMemberId = like.actorMemberId,
+    actorContactId = like.actorContactId,
+    actorOwnerMemberId = like.actorOwnerMemberId,
+    name = like.actorName,
+    tint = like.actorTint,
+    avatar = like.actorAvatar,
+    viewer = viewer,
+    members = members,
+    contacts = contacts,
+)
+
+private fun commentActorDisplay(
+    comment: SharedMomentComment,
+    viewer: Member,
+    members: Map<Long, Member>,
+    contacts: Map<Long, Contact>,
+): DisplayActor = actorDisplay(
+    actorMemberId = comment.actorMemberId,
+    actorContactId = comment.actorContactId,
+    actorOwnerMemberId = comment.actorOwnerMemberId,
+    name = comment.actorName,
+    tint = comment.actorTint,
+    avatar = comment.actorAvatar,
+    viewer = viewer,
+    members = members,
+    contacts = contacts,
+)
+
+/** 当前成员世界里某个身份（null = 我）的显示信息，用于发布 / 评论输入行。 */
+private fun identityDisplay(contactId: Long?, me: Member, contacts: Map<Long, Contact>): DisplayActor =
+    if (contactId == null) {
+        DisplayActor("我", me.tint, me.avatar)
+    } else {
+        contacts[contactId]?.let { DisplayActor(it.name, it.tint, it.avatar) }
+            ?: DisplayActor("已离开的成员", "songyan", "")
+    }

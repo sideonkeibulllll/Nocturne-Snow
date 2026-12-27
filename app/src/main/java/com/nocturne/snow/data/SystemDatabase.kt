@@ -112,10 +112,19 @@ interface KeptMessageDao {
     suspend fun deleteAll()
 }
 
-@Database(entities = [Member::class, KeptMessage::class], version = 4, exportSchema = false)
+@Database(
+    entities = [
+        Member::class, KeptMessage::class,
+        SharedMoment::class, SharedMomentLike::class, SharedMomentComment::class,
+        MemberTag::class, MemberTagLink::class,
+    ],
+    version = 5,
+    exportSchema = false,
+)
 abstract class SystemDatabase : RoomDatabase() {
     abstract fun memberDao(): MemberDao
     abstract fun keptMessageDao(): KeptMessageDao
+    abstract fun sharedMomentDao(): SharedMomentDao
 
     companion object {
         /** 版本 1 → 2：成员增加账号密码哈希与管理员标记，首位成员（最早住进来的）成为管理员。 */
@@ -147,6 +156,62 @@ abstract class SystemDatabase : RoomDatabase() {
         val MIGRATION_3_4 = object : Migration(3, 4) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE `members` ADD COLUMN `avatar` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
+        /**
+         * 版本 4 → 5：新增跨成员共享的朋友圈三张表与成员标签两张表，只建表加索引，不动旧数据。
+         * 旧朋友圈数据由 Vault 在升级后首次进入 Ready 时迁移进这些表。
+         */
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `shared_moments` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`authorMemberId` INTEGER, `authorName` TEXT NOT NULL, `authorTint` TEXT NOT NULL, " +
+                        "`authorAvatar` TEXT NOT NULL DEFAULT '', `ownerMemberId` INTEGER NOT NULL, " +
+                        "`text` TEXT NOT NULL, `media` TEXT NOT NULL DEFAULT '', `visibility` TEXT NOT NULL, " +
+                        "`visibleTagIds` TEXT NOT NULL DEFAULT '', `visibleMemberIds` TEXT NOT NULL DEFAULT '', " +
+                        "`createdAt` INTEGER NOT NULL)",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `shared_moment_likes` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`momentId` INTEGER NOT NULL, `actorKey` TEXT NOT NULL, " +
+                        "`actorMemberId` INTEGER, `actorContactId` INTEGER, `actorOwnerMemberId` INTEGER, " +
+                        "`actorName` TEXT NOT NULL, `actorTint` TEXT NOT NULL, " +
+                        "`actorAvatar` TEXT NOT NULL DEFAULT '', `createdAt` INTEGER NOT NULL, " +
+                        "FOREIGN KEY(`momentId`) REFERENCES `shared_moments`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_shared_moment_likes_momentId` ON `shared_moment_likes` (`momentId`)")
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_shared_moment_likes_momentId_actorKey` " +
+                        "ON `shared_moment_likes` (`momentId`, `actorKey`)",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `shared_moment_comments` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`momentId` INTEGER NOT NULL, `actorKey` TEXT NOT NULL, " +
+                        "`actorMemberId` INTEGER, `actorContactId` INTEGER, `actorOwnerMemberId` INTEGER, " +
+                        "`actorName` TEXT NOT NULL, `actorTint` TEXT NOT NULL, " +
+                        "`actorAvatar` TEXT NOT NULL DEFAULT '', `text` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, " +
+                        "FOREIGN KEY(`momentId`) REFERENCES `shared_moments`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_shared_moment_comments_momentId` ON `shared_moment_comments` (`momentId`)")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `member_tags` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`name` TEXT NOT NULL, `createdAt` INTEGER NOT NULL)",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `member_tag_links` (" +
+                        "`tagId` INTEGER NOT NULL, `memberId` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`tagId`, `memberId`), " +
+                        "FOREIGN KEY(`tagId`) REFERENCES `member_tags`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE, " +
+                        "FOREIGN KEY(`memberId`) REFERENCES `members`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_member_tag_links_tagId` ON `member_tag_links` (`tagId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_member_tag_links_memberId` ON `member_tag_links` (`memberId`)")
             }
         }
     }

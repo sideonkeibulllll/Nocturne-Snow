@@ -89,6 +89,16 @@ object QIcons {
     val person: ImageVector by lazy {
         qIcon("person", "M12,12 A4,4 0 1,0 12,4 A4,4 0 1,0 12,12 Z", "M4.5,20.5 C5.5,16.5 8.5,14.5 12,14.5 C15.5,14.5 18.5,16.5 19.5,20.5")
     }
+    /** 成员标签：一枚带小孔的吊牌。 */
+    val tag: ImageVector by lazy {
+        qIcon(
+            "tag",
+            "M3.5,11.2 V4.5 C3.5,3.9 3.9,3.5 4.5,3.5 H11.2 C11.5,3.5 11.8,3.6 12,3.8 L20.2,12 " +
+                "C20.6,12.4 20.6,13.1 20.2,13.5 L13.5,20.2 C13.1,20.6 12.4,20.6 12,20.2 L3.8,12 " +
+                "C3.6,11.8 3.5,11.5 3.5,11.2 Z",
+            fills = listOf("M7.6,7.2 A1.3,1.3 0 1,0 7.6,9.8 A1.3,1.3 0 1,0 7.6,7.2 Z"),
+        )
+    }
     val moon: ImageVector by lazy { qIcon("moon", "M20,14.5 A8.5,8.5 0 1,1 9.5,4 A7,7 0 0,0 20,14.5 Z") }
     val sun: ImageVector by lazy {
         qIcon(

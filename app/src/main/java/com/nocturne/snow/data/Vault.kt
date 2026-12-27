@@ -4,7 +4,9 @@ import android.content.Context
 import android.net.Uri
 import android.util.Log
 import androidx.room.Room
+import androidx.room.withTransaction
 import com.nocturne.snow.media.ImageStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -12,11 +14,17 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
+import java.util.UUID
 
 /**
  * 整座「长夜听雪」：登记所有成员，决定此刻是谁醒着，并负责成员之间的镜像写入。
@@ -33,10 +41,17 @@ class Vault(context: Context) {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("system", Context.MODE_PRIVATE)
     private val systemDb = Room.databaseBuilder(app, SystemDatabase::class.java, "system.db")
-        .addMigrations(SystemDatabase.MIGRATION_1_2, SystemDatabase.MIGRATION_2_3, SystemDatabase.MIGRATION_3_4)
+        .addMigrations(
+            SystemDatabase.MIGRATION_1_2,
+            SystemDatabase.MIGRATION_2_3,
+            SystemDatabase.MIGRATION_3_4,
+            SystemDatabase.MIGRATION_4_5,
+        )
         .build()
     private val memberDao = systemDb.memberDao()
     private val keptDao = systemDb.keptMessageDao()
+    private val sharedDao = systemDb.sharedMomentDao()
+    private val momentMigrationLock = Mutex()
 
     /** 应用级协程作用域：离开聊天页之后还要落草稿、关数据库，都用它。 */
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -152,6 +167,416 @@ class Vault(context: Context) {
         )
     }
 
+    /* ------------------------------------------------------------------ 共享朋友圈与成员标签 */
+
+    private fun momentsDir(): File = File(app.filesDir, "moments")
+
+    /** 共享朋友圈图片目录下的文件；名字非法（含路径分隔符或 ..）时返回 null。 */
+    fun sharedMomentFile(name: String): File? {
+        if (name.isBlank() || name.contains('/') || name.contains('\\') || name.contains("..")) return null
+        return File(momentsDir(), name)
+    }
+
+    private fun deleteSharedMomentFiles(names: List<String>) {
+        names.forEach { name -> runCatching { sharedMomentFile(name)?.delete() } }
+    }
+
+    /** 当前成员 [viewerId] 可见的共享朋友圈动态（时间倒序），每条带点赞与评论。 */
+    fun observeMomentFeed(viewerId: Long): Flow<List<SharedMomentView>> = combine(
+        sharedDao.observeMoments(),
+        sharedDao.observeLikes(),
+        sharedDao.observeComments(),
+        sharedDao.observeTagLinks(),
+    ) { moments, likes, comments, links ->
+        val viewerTags = links.filter { it.memberId == viewerId }.map { it.tagId }.toSet()
+        val likesBy = likes.groupBy { it.momentId }
+        val commentsBy = comments.groupBy { it.momentId }
+        moments.filter { isSharedMomentVisible(it, viewerId, viewerTags) }.map { moment ->
+            SharedMomentView(
+                moment = moment,
+                likes = likesBy[moment.id].orEmpty(),
+                comments = commentsBy[moment.id].orEmpty(),
+            )
+        }
+    }
+
+    /** 当前成员可见的真实动态数，供「我」页入口显示。 */
+    fun observeMomentCount(viewerId: Long): Flow<Int> =
+        observeMomentFeed(viewerId).map { it.size }.distinctUntilChanged()
+
+    /** 所有成员共享的标签。 */
+    fun observeMemberTags(): Flow<List<MemberTag>> = sharedDao.observeTags()
+
+    /** 所有标签与成员的关联。 */
+    fun observeMemberTagLinks(): Flow<List<MemberTagLink>> = sharedDao.observeTagLinks()
+
+    /** 发布 / 点赞 / 评论时解析出的共享身份。 */
+    private data class MomentActor(
+        val memberId: Long?,
+        val contactId: Long?,
+        val ownerMemberId: Long,
+        val key: String,
+        val name: String,
+        val tint: String,
+        val avatar: String,
+    )
+
+    /** 把当前世界里的一个身份（null = 我，否则通讯录联系人）解析成共享记录里保存的身份。 */
+    private suspend fun resolveMomentActor(store: MemberStore, owner: Member, contactId: Long?): MomentActor? {
+        if (contactId == null) {
+            val live = memberDao.byId(owner.id) ?: owner
+            return MomentActor(
+                memberId = live.id,
+                contactId = null,
+                ownerMemberId = owner.id,
+                key = "m:${live.id}",
+                name = live.name,
+                tint = live.tint,
+                avatar = live.avatar,
+            )
+        }
+        val contact = store.contact(contactId) ?: return null
+        val memberId = contact.memberId
+        if (memberId != null) {
+            val live = memberDao.byId(memberId)
+            return MomentActor(
+                memberId = memberId,
+                contactId = contact.id,
+                ownerMemberId = owner.id,
+                key = "m:$memberId",
+                name = live?.name ?: contact.name,
+                tint = live?.tint ?: contact.tint,
+                avatar = live?.avatar ?: contact.avatar,
+            )
+        }
+        return MomentActor(
+            memberId = null,
+            contactId = contact.id,
+            ownerMemberId = owner.id,
+            key = "c:${owner.id}:${contact.id}",
+            name = contact.name,
+            tint = contact.tint,
+            avatar = contact.avatar,
+        )
+    }
+
+    /**
+     * 以当前醒着的成员身份发布一条共享动态：作者可选「我」或当前世界通讯录里的任一联系人。
+     * SELECTED 时 visibleTagIds 与 visibleMemberIds 至少选一个，否则视为无效。
+     * @return 新动态 id；校验失败或写入失败返回 null。
+     */
+    suspend fun publishSharedMoment(
+        authorContactId: Long?,
+        text: String,
+        imageFiles: List<File>,
+        visibility: String,
+        visibleTagIds: List<Long>,
+        visibleMemberIds: List<Long>,
+    ): Long? = withContext(Dispatchers.IO) {
+        val store = _store.value ?: return@withContext null
+        val owner = _active.value ?: memberDao.byId(store.memberId) ?: return@withContext null
+        val cleanText = text.trim()
+        val files = imageFiles.take(SharedMoment.MAX_MEDIA)
+        if (cleanText.isEmpty() && files.isEmpty()) return@withContext null
+        val author = resolveMomentActor(store, owner, authorContactId) ?: return@withContext null
+        val vis = when (visibility) {
+            SharedMoment.VISIBILITY_SELECTED, SharedMoment.VISIBILITY_PRIVATE -> visibility
+            else -> SharedMoment.VISIBILITY_PUBLIC
+        }
+        val tagIds: List<Long>
+        val memberIds: List<Long>
+        if (vis == SharedMoment.VISIBILITY_SELECTED) {
+            val allTags = sharedDao.allTags().map { it.id }.toSet()
+            val allMembers = memberDao.all().map { it.id }.toSet()
+            tagIds = visibleTagIds.distinct().filter { it in allTags }
+            memberIds = visibleMemberIds.distinct().filter { it in allMembers }
+            if (tagIds.isEmpty() && memberIds.isEmpty()) return@withContext null
+        } else {
+            tagIds = emptyList()
+            memberIds = emptyList()
+        }
+        val dir = momentsDir()
+        if (files.isNotEmpty() && !dir.exists() && !dir.mkdirs()) return@withContext null
+        val copied = mutableListOf<String>()
+        try {
+            val names = files.map { source ->
+                val name = "${UUID.randomUUID()}.jpg"
+                source.copyTo(File(dir, name), overwrite = true)
+                copied += name
+                name
+            }
+            val id = sharedDao.insertMoment(
+                SharedMoment(
+                    authorMemberId = author.memberId,
+                    authorName = author.name,
+                    authorTint = author.tint,
+                    authorAvatar = author.avatar,
+                    ownerMemberId = owner.id,
+                    text = cleanText,
+                    media = names.joinToString("\n"),
+                    visibility = vis,
+                    visibleTagIds = tagIds.joinToString(","),
+                    visibleMemberIds = memberIds.joinToString(","),
+                    createdAt = System.currentTimeMillis(),
+                ),
+            )
+            if (id <= 0L) {
+                copied.forEach { runCatching { File(dir, it).delete() } }
+                return@withContext null
+            }
+            id
+        } catch (e: Exception) {
+            copied.forEach { runCatching { File(dir, it).delete() } }
+            if (e is CancellationException) throw e
+            null
+        }
+    }
+
+    /** 删除一条共享动态：点赞与评论靠外键级联删除，共享图片文件也一并删掉。 */
+    suspend fun deleteSharedMoment(momentId: Long): Boolean = withContext(Dispatchers.IO) {
+        val moment = sharedDao.momentById(momentId) ?: return@withContext false
+        sharedDao.deleteMoment(momentId)
+        deleteSharedMomentFiles(splitSharedMomentMedia(moment.media))
+        true
+    }
+
+    /** 切换某身份对某条共享动态的赞：同一身份（actorKey）只能有一个赞，重复点赞由代码防重。 */
+    suspend fun toggleSharedMomentLike(momentId: Long, actorContactId: Long?): Boolean =
+        withContext(Dispatchers.IO) {
+            val store = _store.value ?: return@withContext false
+            val owner = _active.value ?: memberDao.byId(store.memberId) ?: return@withContext false
+            val actor = resolveMomentActor(store, owner, actorContactId) ?: return@withContext false
+            var liked = false
+            systemDb.withTransaction {
+                if (sharedDao.momentById(momentId) == null) return@withTransaction
+                if (sharedDao.hasLike(momentId, actor.key)) {
+                    sharedDao.deleteLike(momentId, actor.key)
+                } else {
+                    liked = sharedDao.insertLike(
+                        SharedMomentLike(
+                            momentId = momentId,
+                            actorKey = actor.key,
+                            actorMemberId = actor.memberId,
+                            actorContactId = actor.contactId,
+                            actorOwnerMemberId = actor.ownerMemberId,
+                            actorName = actor.name,
+                            actorTint = actor.tint,
+                            actorAvatar = actor.avatar,
+                            createdAt = System.currentTimeMillis(),
+                        ),
+                    ) > 0L
+                }
+            }
+            liked
+        }
+
+    /** 以某身份给共享动态加评论；内容去空白后不能为空。返回评论 id，失败返回 null。 */
+    suspend fun addSharedMomentComment(momentId: Long, actorContactId: Long?, text: String): Long? =
+        withContext(Dispatchers.IO) {
+            val clean = text.trim()
+            if (clean.isEmpty()) return@withContext null
+            val store = _store.value ?: return@withContext null
+            val owner = _active.value ?: memberDao.byId(store.memberId) ?: return@withContext null
+            val actor = resolveMomentActor(store, owner, actorContactId) ?: return@withContext null
+            var id = 0L
+            systemDb.withTransaction {
+                if (sharedDao.momentById(momentId) == null) return@withTransaction
+                id = sharedDao.insertComment(
+                    SharedMomentComment(
+                        momentId = momentId,
+                        actorKey = actor.key,
+                        actorMemberId = actor.memberId,
+                        actorContactId = actor.contactId,
+                        actorOwnerMemberId = actor.ownerMemberId,
+                        actorName = actor.name,
+                        actorTint = actor.tint,
+                        actorAvatar = actor.avatar,
+                        text = clean,
+                        createdAt = System.currentTimeMillis(),
+                    ),
+                )
+            }
+            if (id > 0L) id else null
+        }
+
+    suspend fun deleteSharedMomentComment(commentId: Long) {
+        withContext(Dispatchers.IO) { sharedDao.deleteComment(commentId) }
+    }
+
+    /** 新建一个共享标签：名称去空白后不能为空、不能重名。返回标签 id，失败返回 null。 */
+    suspend fun createMemberTag(rawName: String): Long? = withContext(Dispatchers.IO) {
+        val name = rawName.trim()
+        if (name.isEmpty()) return@withContext null
+        if (sharedDao.tagByName(name) != null) return@withContext null
+        val id = sharedDao.insertTag(MemberTag(name = name, createdAt = System.currentTimeMillis()))
+        if (id > 0L) id else null
+    }
+
+    /** 删除标签：成员本身不受影响，标签与成员的关联靠外键级联清掉。 */
+    suspend fun deleteMemberTag(tagId: Long) {
+        withContext(Dispatchers.IO) { sharedDao.deleteTag(tagId) }
+    }
+
+    /** 勾选 / 取消某位成员的某个标签，实时落库。 */
+    suspend fun setMemberTag(tagId: Long, memberId: Long, linked: Boolean) {
+        withContext(Dispatchers.IO) {
+            if (linked) {
+                if (sharedDao.tagById(tagId) != null && memberDao.byId(memberId) != null) {
+                    sharedDao.insertTagLink(MemberTagLink(tagId, memberId))
+                }
+            } else {
+                sharedDao.deleteTagLink(tagId, memberId)
+            }
+        }
+    }
+
+    /**
+     * 升级后首次进入 Ready 时，把所有成员库里的旧朋友圈迁入共享表：
+     * 作者与点赞 / 评论身份按「成员 → 成员 id，普通联系人 → 快照」映射；旧动态一律 PUBLIC；
+     * 图片复制进 filesDir/moments/（旧文件保留不删）；旧表保留。
+     * 失败只记日志、不设标记，下次进入 Ready 再试。
+     */
+    private suspend fun migrateLegacyMomentsIfNeeded() = withContext(Dispatchers.IO) {
+        momentMigrationLock.withLock {
+            if (prefs.getBoolean(KEY_MOMENTS_MIGRATED, false)) return@withLock
+            val snapshots = mutableListOf<Triple<Member, MemberStore, LegacyMomentsSnapshot>>()
+            for (m in memberDao.all()) {
+                val store = open(m)
+                val snap = runCatching { store.legacyMomentsSnapshot() }.getOrNull() ?: continue
+                if (!snap.isEmpty) snapshots += Triple(m, store, snap)
+            }
+            val dir = momentsDir()
+            val copiedFiles = mutableListOf<File>()
+            try {
+                systemDb.withTransaction {
+                    for ((member, store, snap) in snapshots) {
+                        val owner = memberDao.byId(member.id) ?: member
+                        val contacts = store.allContacts().associateBy { it.id }
+                        val idMap = mutableMapOf<Long, Long>()
+                        for (old in snap.moments) {
+                            val author = legacyActor(owner, contacts[old.authorContactId], old.authorContactId)
+                            val mediaNames = splitMomentMedia(old.media).mapNotNull { name ->
+                                val src = store.mediaFile(name)
+                                if (!src.isFile) return@mapNotNull null
+                                if (!dir.exists() && !dir.mkdirs()) return@mapNotNull null
+                                val targetName = "${UUID.randomUUID()}.jpg"
+                                val dst = File(dir, targetName)
+                                if (runCatching { src.copyTo(dst, overwrite = true) }.isSuccess) {
+                                    copiedFiles += dst
+                                    targetName
+                                } else {
+                                    null
+                                }
+                            }
+                            val newId = sharedDao.insertMoment(
+                                SharedMoment(
+                                    authorMemberId = author.memberId,
+                                    authorName = author.name,
+                                    authorTint = author.tint,
+                                    authorAvatar = author.avatar,
+                                    ownerMemberId = owner.id,
+                                    text = old.text,
+                                    media = mediaNames.joinToString("\n"),
+                                    visibility = SharedMoment.VISIBILITY_PUBLIC,
+                                    createdAt = old.createdAt,
+                                ),
+                            )
+                            if (newId > 0L) idMap[old.id] = newId
+                        }
+                        for (like in snap.likes) {
+                            val newMomentId = idMap[like.momentId] ?: continue
+                            val actor = legacyActor(owner, contacts[like.authorContactId], like.authorContactId)
+                            sharedDao.insertLike(
+                                SharedMomentLike(
+                                    momentId = newMomentId,
+                                    actorKey = actor.key,
+                                    actorMemberId = actor.memberId,
+                                    actorContactId = actor.contactId,
+                                    actorOwnerMemberId = actor.ownerMemberId,
+                                    actorName = actor.name,
+                                    actorTint = actor.tint,
+                                    actorAvatar = actor.avatar,
+                                    createdAt = like.createdAt,
+                                ),
+                            )
+                        }
+                        for (comment in snap.comments) {
+                            val newMomentId = idMap[comment.momentId] ?: continue
+                            val actor = legacyActor(owner, contacts[comment.authorContactId], comment.authorContactId)
+                            sharedDao.insertComment(
+                                SharedMomentComment(
+                                    momentId = newMomentId,
+                                    actorKey = actor.key,
+                                    actorMemberId = actor.memberId,
+                                    actorContactId = actor.contactId,
+                                    actorOwnerMemberId = actor.ownerMemberId,
+                                    actorName = actor.name,
+                                    actorTint = actor.tint,
+                                    actorAvatar = actor.avatar,
+                                    text = comment.text,
+                                    createdAt = comment.createdAt,
+                                ),
+                            )
+                        }
+                    }
+                }
+                prefs.edit().putBoolean(KEY_MOMENTS_MIGRATED, true).apply()
+            } catch (e: Exception) {
+                copiedFiles.forEach { runCatching { it.delete() } }
+                if (e is CancellationException) throw e
+                Log.w(TAG, "migrate legacy moments failed", e)
+            }
+        }
+    }
+
+    /** 旧朋友圈里的一个身份：null 表示该世界的「我」，否则按联系人映射到成员或普通联系人快照。 */
+    private suspend fun legacyActor(owner: Member, contact: Contact?, rawContactId: Long?): MomentActor {
+        if (rawContactId == null) {
+            return MomentActor(
+                memberId = owner.id,
+                contactId = null,
+                ownerMemberId = owner.id,
+                key = "m:${owner.id}",
+                name = owner.name,
+                tint = owner.tint,
+                avatar = owner.avatar,
+            )
+        }
+        if (contact == null) {
+            return MomentActor(
+                memberId = null,
+                contactId = null,
+                ownerMemberId = owner.id,
+                key = "c:${owner.id}:missing:$rawContactId",
+                name = "已离开的成员",
+                tint = "songyan",
+                avatar = "",
+            )
+        }
+        val memberId = contact.memberId
+        if (memberId != null) {
+            val live = memberDao.byId(memberId)
+            return MomentActor(
+                memberId = memberId,
+                contactId = contact.id,
+                ownerMemberId = owner.id,
+                key = "m:$memberId",
+                name = live?.name ?: contact.name,
+                tint = live?.tint ?: contact.tint,
+                avatar = live?.avatar ?: contact.avatar,
+            )
+        }
+        return MomentActor(
+            memberId = null,
+            contactId = contact.id,
+            ownerMemberId = owner.id,
+            key = "c:${owner.id}:${contact.id}",
+            name = contact.name,
+            tint = contact.tint,
+            avatar = contact.avatar,
+        )
+    }
+
     private suspend fun activate(member: Member) {
         val store = open(member)
         prefs.edit().putLong(KEY_ACTIVE, member.id).apply()
@@ -162,6 +587,8 @@ class Vault(context: Context) {
         store.ensureDefaultGroup()
         // 升级前的旧群幂等补齐到各成员参与者世界（默认全员群不在这里逐个打开）
         runCatching { backfillLegacyGroups(store) }.onFailure { Log.w(TAG, "backfill legacy groups failed", it) }
+        // 升级后首次进入 Ready：把旧的朋友圈数据迁入共享表（失败不影响启动，下次再试）
+        runCatching { migrateLegacyMomentsIfNeeded() }.onFailure { Log.w(TAG, "migrate legacy moments failed", it) }
         _phase.value = Phase.Ready
     }
 
@@ -994,5 +1421,6 @@ class Vault(context: Context) {
         private const val KEY_SECURE = "secure_screen"
         private const val KEY_SECURE_RESET = "secure_screen_reset_once"
         private const val KEY_GATE = "gate_before_switch"
+        private const val KEY_MOMENTS_MIGRATED = "moments_migrated_v1"
     }
 }

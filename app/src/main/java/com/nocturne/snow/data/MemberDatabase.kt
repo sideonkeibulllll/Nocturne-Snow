@@ -639,6 +639,15 @@ data class MomentView(
 internal fun splitMomentMedia(media: String): List<String> =
     media.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
 
+/** 旧朋友圈数据的一次性快照，升级后由 Vault 迁入 system.db 的共享朋友圈表。 */
+data class LegacyMomentsSnapshot(
+    val moments: List<Moment> = emptyList(),
+    val likes: List<MomentLike> = emptyList(),
+    val comments: List<MomentComment> = emptyList(),
+) {
+    val isEmpty: Boolean get() = moments.isEmpty() && likes.isEmpty() && comments.isEmpty()
+}
+
 @Dao
 interface ContactDao {
     @Query("SELECT * FROM contacts ORDER BY (memberId IS NULL), createdAt, id")
@@ -663,6 +672,9 @@ interface ContactDao {
 
     @Query("SELECT * FROM contacts WHERE memberId = :memberId")
     suspend fun byMemberId(memberId: Long): Contact?
+
+    @Query("SELECT * FROM contacts ORDER BY id")
+    suspend fun all(): List<Contact>
 
     /** 通讯录里所有同住成员（memberId 非空），默认全员群的成员来源。 */
     @Query("SELECT * FROM contacts WHERE memberId IS NOT NULL ORDER BY id")
@@ -1075,6 +1087,15 @@ interface MomentDao {
 
     @Query("SELECT COUNT(*) FROM moments")
     fun observeCount(): Flow<Int>
+
+    @Query("SELECT * FROM moments ORDER BY createdAt, id")
+    suspend fun allMoments(): List<Moment>
+
+    @Query("SELECT * FROM moment_likes ORDER BY createdAt, id")
+    suspend fun allLikes(): List<MomentLike>
+
+    @Query("SELECT * FROM moment_comments ORDER BY createdAt, id")
+    suspend fun allComments(): List<MomentComment>
 
     @Query("SELECT * FROM moments WHERE id = :id")
     suspend fun byId(id: Long): Moment?

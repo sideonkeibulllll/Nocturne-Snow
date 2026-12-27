@@ -567,7 +567,9 @@ fun SelfTab(
 ) {
     val q = LocalQ.current
     val systemName by vault.systemName.collectAsStateWithLifecycle()
-    val momentCount by store.observeMomentCount().collectAsStateWithLifecycle(initialValue = 0)
+    // 当前成员可见的真实动态数（共享朋友圈里按可见范围过滤后的条数）
+    val momentCount by remember(member.id) { vault.observeMomentCount(member.id) }
+        .collectAsStateWithLifecycle(initialValue = 0)
     Column(
         Modifier
             .fillMaxSize()
