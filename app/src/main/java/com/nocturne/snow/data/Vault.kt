@@ -55,7 +55,9 @@ class Vault(context: Context) {
     /** 打开身份面板前先验证锁屏。 */
     val gate: StateFlow<Boolean> = _gate
 
-    val systemName: String get() = prefs.getString(KEY_NAME, DEFAULT_NAME) ?: DEFAULT_NAME
+    private val _systemName = MutableStateFlow(prefs.getString(KEY_NAME, DEFAULT_NAME) ?: DEFAULT_NAME)
+    /** 空间名：整个应用共用的软件名，改了之后所有页面立即跟着变。 */
+    val systemName: StateFlow<String> = _systemName
 
     /** 已打开的成员世界（按最近使用淘汰，当前成员永不被淘汰）。 */
     private val cache = LinkedHashMap<Long, MemberStore>(4, 0.75f, true)
@@ -115,6 +117,7 @@ class Vault(context: Context) {
             .putString(KEY_NAME, name)
             .putLong(KEY_ACTIVE, id)
             .apply()
+        _systemName.value = name
         _active.value = memberDao.byId(id) ?: return false
         activate(_active.value!!)
         return true
@@ -319,6 +322,15 @@ class Vault(context: Context) {
     fun setGate(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_GATE, enabled).apply()
         _gate.value = enabled
+    }
+
+    /** 修改空间名：空白不接受，成功写入后所有页面立即更新。 */
+    fun setSystemName(name: String): Boolean {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return false
+        prefs.edit().putString(KEY_NAME, trimmed).apply()
+        _systemName.value = trimmed
+        return true
     }
 
     fun launch(block: suspend () -> Unit) {

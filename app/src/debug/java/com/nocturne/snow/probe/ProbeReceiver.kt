@@ -164,7 +164,7 @@ private object Probe {
 
     private suspend fun state(vault: com.nocturne.snow.data.Vault, ctx: Context): List<String> {
         val out = mutableListOf<String>()
-        out += "phase=${vault.phase.value} active=${vault.activeMember.value?.name} space=${vault.systemName} secure=${vault.secure.value} gate=${vault.gate.value}"
+        out += "phase=${vault.phase.value} active=${vault.activeMember.value?.name} space=${vault.systemName.value} secure=${vault.secure.value} gate=${vault.gate.value}"
         for (m in vault.members.value) {
             val s = vault.storeFor(m.id) ?: continue
             val convs = s.observeConversations().first()

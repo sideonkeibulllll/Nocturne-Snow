@@ -70,6 +70,7 @@ fun MemberSpace(
     var groupChatId by rememberSaveable { mutableStateOf<Long?>(null) }
     var lastGroupId by remember { mutableStateOf<Long?>(null) }
     var selfProfile by rememberSaveable { mutableStateOf(false) }
+    var settingsOpen by rememberSaveable { mutableStateOf(false) }
     var contactProfileId by rememberSaveable { mutableStateOf<Long?>(null) }
     var lastContactProfileId by remember { mutableStateOf<Long?>(null) }
     var panel by remember { mutableStateOf(false) }
@@ -143,6 +144,7 @@ fun MemberSpace(
                         onOpenProfile = { selfProfile = true },
                         onEditSelf = { editor = EditorRequest.EditMember(member) },
                         onNewMember = { editor = EditorRequest.NewMember },
+                        onOpenSettings = { settingsOpen = true },
                     )
                 }
             }
@@ -203,6 +205,20 @@ fun MemberSpace(
             onEdit = { editor = EditorRequest.EditMember(member) },
             // 不直接切换：走与「我」页相同的 requestPanel()（锁屏验证 + 身份面板长按 + 雪幕）
             onSwitchIdentity = { requestPanel() },
+        )
+    }
+
+    // 设置页：从「我」页滑入，盖住标签页
+    AnimatedVisibility(
+        visible = settingsOpen,
+        enter = slideInHorizontally(tween(380, easing = QEase.emphasized)) { it } + fadeIn(tween(200)),
+        exit = slideOutHorizontally(tween(220, easing = QEase.accel)) { it } + fadeOut(tween(160)),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        SettingsScreen(
+            vault = vault,
+            member = member,
+            onBack = { settingsOpen = false },
         )
     }
 

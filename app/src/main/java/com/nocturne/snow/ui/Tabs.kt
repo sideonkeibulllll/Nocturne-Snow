@@ -48,7 +48,6 @@ import com.nocturne.snow.data.GroupRow
 import com.nocturne.snow.data.Member
 import com.nocturne.snow.data.MemberStore
 import com.nocturne.snow.data.Vault
-import com.nocturne.snow.theme.ACCENTS
 import com.nocturne.snow.theme.LocalQ
 import com.nocturne.snow.theme.QIcons
 import com.nocturne.snow.theme.QType
@@ -71,6 +70,7 @@ fun ConversationsTab(
     onNewGroup: () -> Unit,
 ) {
     val q = LocalQ.current
+    val systemName by vault.systemName.collectAsStateWithLifecycle()
     val rows by store.observeConversations().collectAsStateWithLifecycle(initialValue = emptyList())
     val groups by store.observeGroups().collectAsStateWithLifecycle(initialValue = emptyList())
     val entries = remember(rows, groups) {
@@ -106,7 +106,7 @@ fun ConversationsTab(
             QButton("新成员", onNewMember, variant = BtnVariant.Tonal, size = BtnSize.Sm, icon = QIcons.plus)
         }
         Text(
-            vault.systemName,
+            systemName,
             style = QType.over,
             color = q.inkFaint,
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
@@ -485,19 +485,19 @@ fun SelfTab(
     onOpenProfile: () -> Unit,
     onEditSelf: () -> Unit,
     onNewMember: () -> Unit,
+    onOpenSettings: () -> Unit,
 ) {
     val q = LocalQ.current
-    val secure by vault.secure.collectAsStateWithLifecycle()
-    val gate by vault.gate.collectAsStateWithLifecycle()
-        Column(
-            Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .verticalScroll(rememberScrollState()),
-        ) {
+    val systemName by vault.systemName.collectAsStateWithLifecycle()
+    Column(
+        Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .verticalScroll(rememberScrollState()),
+    ) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(vault.systemName, style = QType.over, color = q.inkFaint)
+                Text(systemName, style = QType.over, color = q.inkFaint)
                 Text("我", style = QType.h2, color = q.ink)
             }
             QTag("当前身份", modifier = Modifier)
@@ -532,26 +532,36 @@ fun SelfTab(
             }
         }
 
-        SectionTitle("个性化外观", Modifier.padding(horizontal = 4.dp))
-        Panel(Modifier.padding(horizontal = 20.dp), padding = 16.dp) {
-            Text("强调色", style = QType.label, color = q.inkSoft)
-            Spacer(Modifier.height(10.dp))
-            SwatchRow(member.accent) { id ->
-                vault.launch { vault.updateMember(member.copy(accent = id)) }
+        SectionTitle("外观与设置", Modifier.padding(horizontal = 4.dp))
+        Panel(Modifier.padding(horizontal = 20.dp), padding = 12.dp) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onOpenSettings)
+                    .padding(horizontal = 4.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    Modifier.size(36.dp).clip(CircleShape).background(q.soft),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(QIcons.sliders, contentDescription = null, tint = q.primary, modifier = Modifier.size(18.dp))
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("设置与外观", style = QType.sub, color = q.ink)
+                    Text(
+                        "当前 ${accentById(member.accent).name} · ${appearanceModeLabel(member.mode)} · 空间名 · 隐私守护",
+                        style = QType.small,
+                        color = q.inkFaint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Icon(QIcons.chevronRight, contentDescription = "打开设置", tint = q.inkFaint, modifier = Modifier.size(18.dp))
             }
-            Spacer(Modifier.height(16.dp))
-            Text("明暗", style = QType.label, color = q.inkSoft)
-            Spacer(Modifier.height(10.dp))
-            val modes = listOf("LIGHT", "DARK", "SYSTEM")
-            Segmented(listOf("浅色", "深色", "跟随系统"), modes.indexOf(member.mode).coerceAtLeast(0), onSelect = { index ->
-                vault.launch { vault.updateMember(member.copy(mode = modes[index])) }
-            })
-            Text(
-                "外观跟着成员走：换成谁，就用谁喜欢的样子。",
-                style = QType.small,
-                color = q.inkFaint,
-                modifier = Modifier.padding(top = 12.dp),
-            )
         }
 
         SectionTitle("同住的成员 · ${members.size} 人", Modifier.padding(horizontal = 4.dp))
@@ -582,34 +592,7 @@ fun SelfTab(
                 modifier = Modifier.fillMaxWidth(),
             )
         }
-
-        SectionTitle("隐私守护", Modifier.padding(horizontal = 4.dp))
-        Panel(Modifier.padding(horizontal = 20.dp), padding = 16.dp) {
-            SwitchRow(
-                "阻止截屏与最近任务预览",
-                "打开后，这个应用的内容无法被截屏，最近任务里只显示空白。",
-                secure,
-            ) { vault.setSecure(it) }
-            DividerLine()
-            SwitchRow(
-                "切换身份前验证锁屏",
-                "打开身份面板之前，先用手机的锁屏密码或指纹确认是你。",
-                gate,
-            ) { vault.setGate(it) }
-        }
-
-        SectionTitle("关于", Modifier.padding(horizontal = 4.dp))
-        InfoBanner(
-            "长夜听雪没有申请联网权限，系统层面就无法把这里的数据发出去。" +
-                "每位成员的对话、图片与录音各自独立保存，只在本机。",
-            Modifier.padding(horizontal = 20.dp),
-        )
-        Text(
-            "长夜听雪 · Nocturne Snow 0.1.0",
-            style = QType.small,
-            color = q.inkFaint,
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 20.dp),
-        )
+        Spacer(Modifier.height(24.dp))
     }
 }
 
