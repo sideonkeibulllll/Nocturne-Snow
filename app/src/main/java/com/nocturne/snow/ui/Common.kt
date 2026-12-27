@@ -42,6 +42,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.compositionLocalOf
@@ -241,7 +242,9 @@ fun ToastHost(content: @Composable () -> Unit) {
         }
     }
     Box(Modifier.fillMaxSize()) {
-        content()
+        CompositionLocalProvider(LocalToast provides send) {
+            content()
+        }
         AnimatedVisibility(
             visible = message != null,
             enter = fadeIn(tween(240, easing = QEase.decel)) + slideInVertically(tween(240, easing = QEase.decel)) { it / 3 },

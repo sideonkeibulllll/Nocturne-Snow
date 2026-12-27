@@ -47,8 +47,8 @@ class Vault(context: Context) {
     val members: StateFlow<List<Member>> =
         memberDao.observeAll().stateIn(scope, SharingStarted.Eagerly, emptyList())
 
-    private val _secure = MutableStateFlow(prefs.getBoolean(KEY_SECURE, true))
-    /** 阻止截屏与最近任务预览。 */
+    private val _secure = MutableStateFlow(initialSecure())
+    /** 阻止截屏与最近任务预览：默认关闭，可在「我」页里手动打开。 */
     val secure: StateFlow<Boolean> = _secure
 
     private val _gate = MutableStateFlow(prefs.getBoolean(KEY_GATE, false))
@@ -256,6 +256,18 @@ class Vault(context: Context) {
 
     /* ------------------------------------------------------------------ 开关 */
 
+    /** 旧版本默认开启截屏限制；升级后强制关闭一次，之后仍可由主人在「我」页里自行打开。 */
+    private fun initialSecure(): Boolean {
+        if (!prefs.getBoolean(KEY_SECURE_RESET, false)) {
+            prefs.edit()
+                .putBoolean(KEY_SECURE, false)
+                .putBoolean(KEY_SECURE_RESET, true)
+                .apply()
+            return false
+        }
+        return prefs.getBoolean(KEY_SECURE, false)
+    }
+
     fun setSecure(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_SECURE, enabled).apply()
         _secure.value = enabled
@@ -276,6 +288,7 @@ class Vault(context: Context) {
         private const val KEY_NAME = "space_name"
         private const val KEY_ACTIVE = "active_member"
         private const val KEY_SECURE = "secure_screen"
+        private const val KEY_SECURE_RESET = "secure_screen_reset_once"
         private const val KEY_GATE = "gate_before_switch"
     }
 }

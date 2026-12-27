@@ -30,6 +30,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -52,6 +53,8 @@ import com.nocturne.snow.theme.LocalQ
 import com.nocturne.snow.theme.QEase
 import com.nocturne.snow.theme.QIcons
 import com.nocturne.snow.theme.QType
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** 当前醒着的这一位成员的世界：三个标签页 + 盖在上面的聊天页。 */
 @Composable
@@ -66,6 +69,8 @@ fun MemberSpace(
     var lastChatId by remember { mutableStateOf<Long?>(null) }
     var panel by remember { mutableStateOf(false) }
     var editor by remember { mutableStateOf<EditorRequest?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    LaunchedEffect(editor) { saving = false }
     val gate by vault.gate.collectAsStateWithLifecycle()
     val members by vault.members.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -164,6 +169,24 @@ fun MemberSpace(
         )
     }
 
+    /** 保存编辑器内容：保存中禁止重复提交，成功后关闭面板并提示，失败留在原地说明原因。 */
+    fun submitEditor(action: suspend () -> Boolean, success: String, failure: String) {
+        if (saving) return
+        saving = true
+        vault.launch {
+            val ok = runCatching { action() }.getOrDefault(false)
+            withContext(Dispatchers.Main) {
+                saving = false
+                if (ok) {
+                    editor = null
+                    toast(success)
+                } else {
+                    toast(failure)
+                }
+            }
+        }
+    }
+
     when (val request = editor) {
         null -> Unit
         EditorRequest.NewMember -> MemberEditor(
@@ -171,10 +194,14 @@ fun MemberSpace(
             confirmText = "住进来",
             initial = null,
             onDismiss = { editor = null },
+            busy = saving,
             onSave = { name, bio, tint, accent, mode ->
-                vault.launch {
-                    if (!vault.createMember(name, bio, tint, accent, mode)) toast("名字不能为空")
-                }
+                val trimmed = name.trim()
+                submitEditor(
+                    action = { vault.createMember(trimmed, bio, tint, accent, mode) },
+                    success = "「$trimmed」住进来了",
+                    failure = "没能请进来，名字不能为空或写入失败",
+                )
             },
         )
         is EditorRequest.EditMember -> MemberEditor(
@@ -182,31 +209,62 @@ fun MemberSpace(
             confirmText = "保存",
             initial = request.member,
             onDismiss = { editor = null },
+            busy = saving,
             onSave = { name, bio, tint, accent, mode ->
                 val target = request.member
-                vault.launch { vault.updateMember(target.copy(name = name, bio = bio, tint = tint, accent = accent, mode = mode)) }
+                submitEditor(
+                    action = {
+                        if (name.isBlank()) {
+                            false
+                        } else {
+                            vault.updateMember(target.copy(name = name.trim(), bio = bio, tint = tint, accent = accent, mode = mode))
+                            true
+                        }
+                    },
+                    success = "资料已保存",
+                    failure = "名字不能为空或保存失败",
+                )
             },
         )
         is EditorRequest.NewContact -> ContactEditor(
             title = "新建联系人",
             initial = null,
             onDismiss = { editor = null },
+            busy = saving,
             onSave = { name, bio, tint ->
-                vault.launch {
-                    if (name.isBlank()) {
-                        toast("名字不能为空")
-                    } else {
-                        store.createContact(name, bio, tint)
-                    }
-                }
+                val trimmed = name.trim()
+                submitEditor(
+                    action = {
+                        if (trimmed.isBlank()) {
+                            false
+                        } else {
+                            store.createContact(trimmed, bio, tint)
+                            true
+                        }
+                    },
+                    success = "已添加联系人「$trimmed」",
+                    failure = "没能添加联系人，名字不能为空或写入失败",
+                )
             },
         )
         is EditorRequest.EditContact -> ContactEditor(
             title = "编辑联系人",
             initial = request.contact,
             onDismiss = { editor = null },
+            busy = saving,
             onSave = { name, bio, tint ->
-                vault.launch { store.updateContact(request.contact.copy(name = name, bio = bio, tint = tint)) }
+                submitEditor(
+                    action = {
+                        if (name.isBlank()) {
+                            false
+                        } else {
+                            store.updateContact(request.contact.copy(name = name.trim(), bio = bio, tint = tint))
+                            true
+                        }
+                    },
+                    success = "联系人资料已保存",
+                    failure = "名字不能为空或保存失败",
+                )
             },
         )
     }

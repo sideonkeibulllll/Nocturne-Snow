@@ -27,6 +27,7 @@ fun MemberEditor(
     confirmText: String,
     initial: Member?,
     onDismiss: () -> Unit,
+    busy: Boolean = false,
     onSave: (name: String, bio: String, tint: String, accent: String, mode: String) -> Unit,
 ) {
     val q = LocalQ.current
@@ -58,7 +59,7 @@ fun MemberEditor(
             { onSave(name, bio, tint, accent, mode) },
             variant = BtnVariant.Filled,
             modifier = Modifier.fillMaxWidth(),
-            enabled = name.isNotBlank(),
+            enabled = name.isNotBlank() && !busy,
         )
         Text(
             "强调色与明暗属于「个性化外观」，不是身份的一部分，之后随时能改。",
@@ -75,6 +76,7 @@ fun ContactEditor(
     title: String,
     initial: Contact?,
     onDismiss: () -> Unit,
+    busy: Boolean = false,
     onSave: (name: String, bio: String, tint: String) -> Unit,
 ) {
     var name by remember { mutableStateOf(initial?.name ?: "") }
@@ -95,9 +97,9 @@ fun ContactEditor(
                 { onSave(name, bio, tint) },
                 variant = BtnVariant.Filled,
                 modifier = Modifier.weight(1f),
-                enabled = name.isNotBlank(),
+                enabled = name.isNotBlank() && !busy,
             )
-            QButton("取消", onDismiss, variant = BtnVariant.Tonal, modifier = Modifier.weight(1f))
+            QButton("取消", onDismiss, variant = BtnVariant.Tonal, modifier = Modifier.weight(1f), enabled = !busy)
         }
     }
 }
