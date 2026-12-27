@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -32,6 +33,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -43,6 +45,8 @@ import com.nocturne.snow.theme.LocalQ
 import com.nocturne.snow.theme.QIcons
 import com.nocturne.snow.theme.QType
 import com.nocturne.snow.theme.contrastOn
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** 明暗模式的中文说法。 */
 internal fun appearanceModeLabel(mode: String): String = when (mode) {
@@ -67,6 +71,7 @@ fun SettingsScreen(
     val systemName by vault.systemName.collectAsStateWithLifecycle()
     val secure by vault.secure.collectAsStateWithLifecycle()
     val gate by vault.gate.collectAsStateWithLifecycle()
+    val members by vault.members.collectAsStateWithLifecycle()
     val versionName = remember {
         runCatching {
             @Suppress("DEPRECATION")
@@ -75,8 +80,30 @@ fun SettingsScreen(
     }
     var renaming by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf("") }
+    var passwordEditing by remember { mutableStateOf(false) }
+    var passwordDraft by remember { mutableStateOf("") }
+    var passwordSaving by remember { mutableStateOf(false) }
 
     BackHandler(enabled = !renaming) { onBack() }
+
+    /** 保存当前成员的账号密码：留空表示清除密码；保存期间防连点。 */
+    fun savePassword(input: String) {
+        if (passwordSaving) return
+        passwordSaving = true
+        vault.launch {
+            val ok = runCatching { vault.setPassword(member.id, input) }.getOrDefault(false)
+            withContext(Dispatchers.Main) {
+                passwordSaving = false
+                if (ok) {
+                    passwordEditing = false
+                    passwordDraft = ""
+                    toast(if (input.trim().isEmpty()) "已清除密码，不设账号密码" else "账号密码已保存")
+                } else {
+                    toast("没能保存密码，请再试一次")
+                }
+            }
+        }
+    }
 
     Box(Modifier.fillMaxSize().background(q.bg)) {
         Column(
@@ -142,6 +169,109 @@ fun SettingsScreen(
                             color = q.ink,
                             maxLines = 1,
                         )
+                    }
+                }
+
+                // 账号安全：账号密码属于当前成员；管理员身份属于成员本身
+                SectionTitle("账号安全", Modifier.padding(horizontal = 4.dp))
+                Panel(Modifier.padding(horizontal = 20.dp), padding = 16.dp) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("当前身份", style = QType.label, color = q.inkSoft)
+                            Row(
+                                Modifier.padding(top = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    member.name,
+                                    style = QType.h3,
+                                    color = q.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (member.isAdmin) QTag("管理员") else QTag("普通成员", color = q.inkSoft)
+                            }
+                        }
+                    }
+                    DividerLine(Modifier.padding(vertical = 12.dp))
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("账号密码", style = QType.label, color = q.inkSoft)
+                            Text(
+                                if (member.passwordHash.isNotEmpty()) "已设置" else "未设置",
+                                style = QType.sub,
+                                color = q.ink,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        QButton(
+                            if (member.passwordHash.isNotEmpty()) "修改账号密码" else "设置账号密码",
+                            {
+                                passwordDraft = ""
+                                passwordEditing = true
+                            },
+                            variant = BtnVariant.Tonal,
+                            size = BtnSize.Sm,
+                        )
+                    }
+                    Text(
+                        "设置后，按住切换到「${member.name}」需要先输入密码；留空即不设密码。",
+                        style = QType.small,
+                        color = q.inkFaint,
+                        modifier = Modifier.padding(top = 10.dp),
+                    )
+                }
+                Panel(Modifier.padding(horizontal = 20.dp).padding(top = 10.dp), padding = 16.dp) {
+                    Text("管理员", style = QType.label, color = q.inkSoft)
+                    Text(
+                        "只有管理员可以请离成员、调整管理员；至少保留一位管理员。",
+                        style = QType.small,
+                        color = q.inkFaint,
+                        modifier = Modifier.padding(top = 4.dp, bottom = 6.dp),
+                    )
+                    if (!member.isAdmin) {
+                        InfoBanner(
+                            "只有管理员可以调整管理员",
+                            Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                        )
+                    }
+                    members.forEachIndexed { index, m ->
+                        if (index > 0) DividerLine()
+                        val label = m.name + if (m.id == member.id) "（我）" else ""
+                        if (member.isAdmin) {
+                            SwitchRow(
+                                title = label,
+                                desc = if (m.isAdmin) "管理员" else "普通成员",
+                                checked = m.isAdmin,
+                            ) { next ->
+                                vault.launch {
+                                    val ok = runCatching { vault.setAdmin(m.id, next) }.getOrDefault(false)
+                                    withContext(Dispatchers.Main) {
+                                        if (!ok) toast("至少需要保留一位管理员")
+                                    }
+                                }
+                            }
+                        } else {
+                            Row(
+                                Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Avatar(m.name, m.tint, 32.dp)
+                                Text(
+                                    label,
+                                    style = QType.sub,
+                                    color = q.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (m.isAdmin) QTag("管理员") else QTag("普通成员", color = q.inkSoft)
+                            }
+                        }
                     }
                 }
 
@@ -243,6 +373,52 @@ fun SettingsScreen(
                         variant = BtnVariant.Filled,
                         modifier = Modifier.weight(1f),
                         enabled = draft.isNotBlank(),
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+        }
+
+        if (passwordEditing) {
+            val hasPassword = member.passwordHash.isNotEmpty()
+            QSheet(
+                onDismiss = { if (!passwordSaving) passwordEditing = false },
+                title = if (hasPassword) "修改账号密码" else "设置账号密码",
+                subtitle = "留空表示不设密码；设置后切换到「${member.name}」需要输入密码。",
+            ) {
+                QField(
+                    value = passwordDraft,
+                    onValueChange = { passwordDraft = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = if (hasPassword) "输入新密码（留空表示清除密码）" else "输入密码（留空表示不设密码）",
+                    keyboardType = KeyboardType.Password,
+                    password = true,
+                )
+                Spacer(Modifier.height(16.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    QButton(
+                        "取消",
+                        { passwordEditing = false },
+                        variant = BtnVariant.Tonal,
+                        modifier = Modifier.weight(1f),
+                        enabled = !passwordSaving,
+                    )
+                    QButton(
+                        "保存",
+                        { savePassword(passwordDraft) },
+                        variant = BtnVariant.Filled,
+                        modifier = Modifier.weight(1f),
+                        enabled = !passwordSaving,
+                    )
+                }
+                if (hasPassword) {
+                    Spacer(Modifier.height(8.dp))
+                    QButton(
+                        "清除密码",
+                        { savePassword("") },
+                        variant = BtnVariant.Outlined,
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !passwordSaving,
                     )
                 }
                 Spacer(Modifier.height(8.dp))

@@ -77,6 +77,7 @@ class MemberStore(
     private val messages = db.messageDao()
     private val groups = db.groupDao()
     private val polls = db.pollDao()
+    private val groupPolls = db.groupPollDao()
     private val stickers = db.stickerDao()
     private val moments = db.momentDao()
 
@@ -613,6 +614,163 @@ class MemberStore(
         db.withTransaction { polls.deletePoll(pollId) }
     }
 
+    /* ------------------------------------------------------------------ 群聊事项投票 */
+
+    /** 观察某个群聊的全部群投票（含选项、SQL 统计的真实票数与投票人），按创建时间倒序。 */
+    fun observeGroupPolls(groupId: Long): Flow<List<GroupPollView>> =
+        groupPolls.observePollRows(groupId).map { rows -> toGroupPollViews(rows) }
+
+    private fun toGroupPollViews(rows: List<GroupPollRow>): List<GroupPollView> {
+        val views = mutableListOf<GroupPollView>()
+        var currentPoll: GroupPoll? = null
+        val options = mutableListOf<GroupPollOptionView>()
+        val voters = mutableListOf<MutableList<GroupPollVote>>()
+
+        fun flush() {
+            currentPoll?.let { poll ->
+                views += GroupPollView(poll, options.mapIndexed { index, option -> option.copy(voters = voters[index].toList()) })
+            }
+            options.clear()
+            voters.clear()
+        }
+
+        rows.forEach { row ->
+            if (currentPoll?.id != row.pollId) {
+                flush()
+                currentPoll = GroupPoll(
+                    id = row.pollId,
+                    groupId = row.groupId,
+                    title = row.title,
+                    multi = row.multi,
+                    closed = row.closed,
+                    decidedOptionId = row.decidedOptionId,
+                    targetMemberId = row.targetMemberId,
+                    createdAt = row.createdAt,
+                )
+            }
+            val optionId = row.optionId ?: return@forEach
+            if (options.lastOrNull()?.option?.id != optionId) {
+                options += GroupPollOptionView(
+                    option = GroupPollOption(optionId, row.pollId, row.optionText.orEmpty(), row.sortOrder ?: 0),
+                    count = row.voteCount,
+                    voters = emptyList(),
+                )
+                voters.add(mutableListOf())
+            }
+            val voteId = row.voteId ?: return@forEach
+            voters.last() += GroupPollVote(
+                id = voteId,
+                pollId = row.pollId,
+                optionId = optionId,
+                voterContactId = row.voterContactId,
+                createdAt = row.voteCreatedAt ?: 0L,
+            )
+        }
+        flush()
+        return views
+    }
+
+    /**
+     * 在某个群里发起投票：标题必填、选项至少 2 个且每项非空。
+     * [targetMemberId] 非空表示针对某位成员的请离投票（全员群投票用）。
+     * @return 新投票 id；校验不通过或写入失败时返回 null。
+     */
+    suspend fun createGroupPoll(
+        groupId: Long,
+        title: String,
+        options: List<String>,
+        multi: Boolean,
+        targetMemberId: Long? = null,
+    ): Long? {
+        val cleanTitle = title.trim()
+        val cleanOptions = options.map { it.trim() }
+        if (cleanTitle.isEmpty() || cleanOptions.size < 2 || cleanOptions.any { it.isEmpty() }) return null
+        var id = 0L
+        db.withTransaction {
+            if (groups.byId(groupId) == null) return@withTransaction
+            id = groupPolls.insertPoll(
+                GroupPoll(
+                    groupId = groupId,
+                    title = cleanTitle,
+                    multi = multi,
+                    targetMemberId = targetMemberId,
+                    createdAt = System.currentTimeMillis(),
+                ),
+            )
+            groupPolls.insertOptions(
+                cleanOptions.mapIndexed { index, text -> GroupPollOption(pollId = id, text = text, sortOrder = index) },
+            )
+        }
+        return if (id > 0L) id else null
+    }
+
+    /**
+     * 切换某身份对某群投票选项的票：多选勾选/取消；单选改票，再点已投的选项 = 撤票。
+     * 已定案的投票不可再投；同一身份对同一选项不会重复插入（代码判断 + 唯一索引双保险）。
+     */
+    suspend fun toggleGroupPollVote(pollId: Long, optionId: Long, voterContactId: Long?): Boolean {
+        var ok = false
+        db.withTransaction {
+            val poll = groupPolls.byId(pollId) ?: return@withTransaction
+            if (poll.closed) return@withTransaction
+            val option = groupPolls.optionById(optionId) ?: return@withTransaction
+            if (option.pollId != pollId) return@withTransaction
+            val existing = groupPolls.hasVote(pollId, optionId, voterContactId)
+            if (existing) {
+                groupPolls.deleteVote(pollId, optionId, voterContactId)
+            } else {
+                if (!poll.multi) groupPolls.deleteVoterVotes(pollId, voterContactId)
+                if (!groupPolls.hasVote(pollId, optionId, voterContactId)) {
+                    groupPolls.insertVote(
+                        GroupPollVote(
+                            pollId = pollId,
+                            optionId = optionId,
+                            voterContactId = voterContactId,
+                            createdAt = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+            }
+            ok = true
+        }
+        return ok
+    }
+
+    /** 定案群投票：写入 closed = true、decidedOptionId；选项必须属于这项投票。 */
+    suspend fun decideGroupPoll(pollId: Long, optionId: Long): Boolean {
+        var ok = false
+        db.withTransaction {
+            val poll = groupPolls.byId(pollId) ?: return@withTransaction
+            val option = groupPolls.optionById(optionId) ?: return@withTransaction
+            if (option.pollId != pollId) return@withTransaction
+            groupPolls.updatePoll(poll.copy(closed = true, decidedOptionId = optionId))
+            ok = true
+        }
+        return ok
+    }
+
+    /** 重新打开群投票：closed = false、decidedOptionId = null，可以继续投票。 */
+    suspend fun reopenGroupPoll(pollId: Long): Boolean {
+        var ok = false
+        db.withTransaction {
+            val poll = groupPolls.byId(pollId) ?: return@withTransaction
+            groupPolls.updatePoll(poll.copy(closed = false, decidedOptionId = null))
+            ok = true
+        }
+        return ok
+    }
+
+    /** 删除群投票：选项与票靠外键级联一起删除。 */
+    suspend fun deleteGroupPoll(pollId: Long) {
+        db.withTransaction { groupPolls.deletePoll(pollId) }
+    }
+
+    /** 当前世界的默认全员群里，是否存在针对某位成员、已定案为「同意」的请离投票。 */
+    suspend fun hasApprovedRemovalPoll(targetMemberId: Long): Boolean {
+        val group = groups.bySyncKey(Group.DEFAULT_SYNC_KEY) ?: return false
+        return groupPolls.hasDecidedOptionText(group.id, targetMemberId, GroupPoll.APPROVE_TEXT)
+    }
+
     /* ------------------------------------------------------------------ 群聊 */
 
     fun observeGroups(): Flow<List<GroupRow>> = groups.observeAll()
@@ -626,6 +784,7 @@ class MemberStore(
 
     suspend fun group(id: Long): Group? = groups.byId(id)
     suspend fun groupBySyncKey(syncKey: String): Group? = groups.bySyncKey(syncKey)
+    suspend fun defaultGroup(): Group? = groups.bySyncKey(Group.DEFAULT_SYNC_KEY)
     suspend fun allGroups(): List<Group> = groups.all()
     suspend fun groupMessage(id: Long): GroupMessage? = groups.message(id)
     suspend fun groupMessages(groupId: Long): List<GroupMessage> = groups.messagesOf(groupId)

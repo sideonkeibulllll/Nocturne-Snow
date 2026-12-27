@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.security.MessageDigest
 
 /**
  * 整座「长夜听雪」：登记所有成员，决定此刻是谁醒着，并负责成员之间的镜像写入。
@@ -30,7 +31,9 @@ class Vault(context: Context) {
 
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("system", Context.MODE_PRIVATE)
-    private val systemDb = Room.databaseBuilder(app, SystemDatabase::class.java, "system.db").build()
+    private val systemDb = Room.databaseBuilder(app, SystemDatabase::class.java, "system.db")
+        .addMigrations(SystemDatabase.MIGRATION_1_2)
+        .build()
     private val memberDao = systemDb.memberDao()
 
     /** 应用级协程作用域：离开聊天页之后还要落草稿、关数据库，都用它。 */
@@ -65,6 +68,7 @@ class Vault(context: Context) {
 
     init {
         scope.launch {
+            runCatching { ensureAdminExists() }
             val onboarded = prefs.getBoolean(KEY_ONBOARDED, false)
             val saved = prefs.getLong(KEY_ACTIVE, -1L)
             val first = memberDao.byId(saved) ?: memberDao.all().firstOrNull()
@@ -121,7 +125,7 @@ class Vault(context: Context) {
     suspend fun completeOnboarding(spaceName: String, member: Member): Boolean {
         val name = spaceName.trim().ifEmpty { DEFAULT_NAME }
         if (member.name.isBlank()) return false
-        val id = memberDao.insert(member.copy(createdAt = System.currentTimeMillis()))
+        val id = memberDao.insert(member.copy(createdAt = System.currentTimeMillis(), isAdmin = true))
         prefs.edit()
             .putBoolean(KEY_ONBOARDED, true)
             .putString(KEY_NAME, name)
@@ -145,6 +149,7 @@ class Vault(context: Context) {
                 accent = accent,
                 mode = mode,
                 createdAt = System.currentTimeMillis(),
+                isAdmin = false,
             ),
         )
         if (id <= 0L) return false
@@ -155,22 +160,45 @@ class Vault(context: Context) {
 
     suspend fun updateMember(member: Member) {
         if (member.name.isBlank()) return
-        memberDao.update(member)
+        // 密码与管理员身份只走各自的专用方法，避免旧界面副本把新改的值覆盖回去
+        val existing = memberDao.byId(member.id) ?: member
+        val merged = member.copy(passwordHash = existing.passwordHash, isAdmin = existing.isAdmin)
+        memberDao.update(merged)
         memberDao.all().forEach { m ->
-            if (m.id == member.id) return@forEach
+            if (m.id == merged.id) return@forEach
             runCatching {
                 val store = open(m)
-                store.syncContacts(listOf(member))
+                store.syncContacts(listOf(merged))
                 store.ensureDefaultGroup()
-            }.onFailure { Log.w(TAG, "update member ${member.id} in world ${m.id} failed", it) }
+            }.onFailure { Log.w(TAG, "update member ${merged.id} in world ${m.id} failed", it) }
         }
     }
 
-    /** 只有不是当前醒着的成员才能被请走；TA 在其他人世界里的身影与对话一并清除。 */
-    suspend fun deleteMember(id: Long): Boolean {
-        if (id == _active.value?.id) return false
+    /** 请离成员的结果：区分失败原因，供界面给出对应提示。 */
+    enum class DeleteMemberResult { OK, NOT_FOUND, SELF, LAST_MEMBER, NOT_ADMIN, NEEDS_VOTE }
+
+    /**
+     * 请离某位成员：
+     *  - 只有当前醒着的管理员可以请离；
+     *  - 不能请离自己，也不能请离最后一位成员；
+     *  - 被请离的成员存在超过 7 天时，必须在当前世界的全员群里有已定案为「同意」的请离投票
+     *    （[viaVote] = true 表示由该决议执行）；否则拒绝直接删除。
+     * TA 在其他人世界里的身影与对话一并清除。
+     */
+    suspend fun deleteMemberResult(id: Long, viaVote: Boolean = false): DeleteMemberResult {
+        val caller = _active.value ?: return DeleteMemberResult.NOT_ADMIN
+        val freshCaller = memberDao.byId(caller.id) ?: return DeleteMemberResult.NOT_ADMIN
+        if (!freshCaller.isAdmin) return DeleteMemberResult.NOT_ADMIN
+        if (id == caller.id) return DeleteMemberResult.SELF
+        val target = memberDao.byId(id) ?: return DeleteMemberResult.NOT_FOUND
         val others = memberDao.all().filter { it.id != id }
-        if (others.isEmpty()) return false
+        if (others.isEmpty()) return DeleteMemberResult.LAST_MEMBER
+        if (System.currentTimeMillis() - target.createdAt > REMOVAL_VOTE_AGE_MS) {
+            val approved = viaVote && runCatching {
+                _store.value?.hasApprovedRemovalPoll(id) ?: false
+            }.getOrDefault(false)
+            if (!approved) return DeleteMemberResult.NEEDS_VOTE
+        }
         others.forEach { m ->
             runCatching {
                 val store = open(m)
@@ -186,7 +214,68 @@ class Vault(context: Context) {
         memberDao.delete(id)
         app.deleteDatabase(dbName(id))
         File(app.filesDir, "members/$id").deleteRecursively()
+        return DeleteMemberResult.OK
+    }
+
+    suspend fun deleteMember(id: Long, viaVote: Boolean = false): Boolean =
+        deleteMemberResult(id, viaVote) == DeleteMemberResult.OK
+
+    /* ------------------------------------------------------------------ 账号安全 */
+
+    /** 设置或清除某位成员的账号密码：留空（或全空白）表示不设密码。 */
+    suspend fun setPassword(memberId: Long, password: String): Boolean {
+        val target = memberDao.byId(memberId) ?: return false
+        val clean = password.trim()
+        val hash = if (clean.isEmpty()) "" else hashPassword(clean)
+        memberDao.update(target.copy(passwordHash = hash))
         return true
+    }
+
+    /** 校验账号密码：成员未设密码时直接通过。 */
+    fun verifyPassword(member: Member, input: String): Boolean {
+        if (member.passwordHash.isEmpty()) return true
+        return hashPassword(input.trim()) == member.passwordHash
+    }
+
+    /** 调整成员的管理员身份：只有当前醒着的管理员能操作，且至少保留一位管理员。 */
+    suspend fun setAdmin(memberId: Long, admin: Boolean): Boolean {
+        val caller = _active.value ?: return false
+        val freshCaller = memberDao.byId(caller.id) ?: return false
+        if (!freshCaller.isAdmin) return false
+        val target = memberDao.byId(memberId) ?: return false
+        if (target.isAdmin == admin) return true
+        if (!admin) {
+            val adminCount = memberDao.all().count { it.isAdmin }
+            if (adminCount <= 1) return false
+        }
+        memberDao.update(target.copy(isAdmin = admin))
+        return true
+    }
+
+    /** 保证至少有一位管理员：旧库/异常情况下没有管理员时，让最早住进来的成员担任。 */
+    private suspend fun ensureAdminExists() {
+        val all = memberDao.all()
+        if (all.isNotEmpty() && all.none { it.isAdmin }) {
+            memberDao.update(all.first().copy(isAdmin = true))
+        }
+    }
+
+    /** 在当前成员世界的全员群发起「请某位成员离开」的单选投票（同意 / 反对）。 */
+    suspend fun createRemovalPoll(target: Member): Long? = withContext(Dispatchers.IO) {
+        val store = _store.value ?: return@withContext null
+        val caller = _active.value ?: return@withContext null
+        val freshCaller = memberDao.byId(caller.id) ?: return@withContext null
+        if (!freshCaller.isAdmin) return@withContext null
+        if (target.id == caller.id) return@withContext null
+        if (memberDao.byId(target.id) == null) return@withContext null
+        val group = runCatching { store.ensureDefaultGroup() }.getOrNull() ?: return@withContext null
+        store.createGroupPoll(
+            groupId = group.id,
+            title = "请「${target.name}」离开",
+            options = listOf(GroupPoll.APPROVE_TEXT, GroupPoll.REJECT_TEXT),
+            multi = false,
+            targetMemberId = target.id,
+        )
     }
 
     /**
@@ -799,6 +888,15 @@ class Vault(context: Context) {
     companion object {
         private const val TAG = "Vault"
         const val DEFAULT_NAME = "长夜听雪"
+        /** 成员住满这么久（7 天）之后，请离必须先在全员群投票定案为同意。 */
+        const val REMOVAL_VOTE_AGE_MS = 7L * 24 * 3600 * 1000
+
+        /** 账号密码的存储形式：SHA-256 十六进制小写字符串。 */
+        fun hashPassword(password: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(password.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+        }
+
         private const val KEY_ONBOARDED = "onboarded"
         private const val KEY_NAME = "space_name"
         private const val KEY_ACTIVE = "active_member"

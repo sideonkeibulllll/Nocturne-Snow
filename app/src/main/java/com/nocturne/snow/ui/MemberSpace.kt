@@ -46,6 +46,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nocturne.snow.data.Contact
+import com.nocturne.snow.data.Group
 import com.nocturne.snow.data.Member
 import com.nocturne.snow.data.MemberStore
 import com.nocturne.snow.data.Vault
@@ -79,6 +80,8 @@ fun MemberSpace(
     // 从搜索结果跳进聊天页时要定位并短暂高亮的消息 id；聊天页消费后清空，避免重复高亮
     var pendingChatHighlight by remember { mutableStateOf<Long?>(null) }
     var pendingGroupHighlight by remember { mutableStateOf<Long?>(null) }
+    // 从「请离投票」流程进入全员群时，进群后自动打开群事项面板；群聊页消费后清空
+    var pendingGroupPolls by remember { mutableStateOf(false) }
     var selfProfile by rememberSaveable { mutableStateOf(false) }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
     // 朋友圈页（全屏，从「我」页入口滑入）
@@ -141,6 +144,7 @@ fun MemberSpace(
                         },
                         onOpenGroup = {
                             pendingGroupHighlight = null
+                            pendingGroupPolls = false
                             groupReadOnly = false
                             groupChatId = it
                         },
@@ -200,6 +204,7 @@ fun MemberSpace(
             },
             onOpenGroup = {
                 pendingGroupHighlight = null
+                pendingGroupPolls = false
                 groupReadOnly = true
                 groupChatId = it
             },
@@ -238,6 +243,7 @@ fun MemberSpace(
                 searchOpen = false
                 if (message.isGroup) {
                     pendingGroupHighlight = message.id
+                    pendingGroupPolls = false
                     groupReadOnly = message.archived
                     groupChatId = message.targetId
                 } else {
@@ -302,6 +308,7 @@ fun MemberSpace(
                 onBack = {
                     groupChatId = null
                     pendingGroupHighlight = null
+                    pendingGroupPolls = false
                 },
                 readOnly = groupReadOnly,
                 onUnarchive = {
@@ -311,9 +318,12 @@ fun MemberSpace(
                 onDeleted = {
                     groupChatId = null
                     pendingGroupHighlight = null
+                    pendingGroupPolls = false
                 },
                 highlightMessageId = pendingGroupHighlight,
                 onHighlightConsumed = { pendingGroupHighlight = null },
+                openPolls = pendingGroupPolls,
+                onOpenPollsConsumed = { pendingGroupPolls = false },
             )
         }
     }
@@ -448,6 +458,24 @@ fun MemberSpace(
             },
             onEditMember = { editor = EditorRequest.EditMember(it) },
             onNewMember = { editor = EditorRequest.NewMember },
+            onOpenDefaultGroup = {
+                panel = false
+                vault.launch {
+                    val gid = runCatching {
+                        store.groupBySyncKey(Group.DEFAULT_SYNC_KEY)?.id ?: store.ensureDefaultGroup().id
+                    }.getOrNull()
+                    withContext(Dispatchers.Main) {
+                        if (gid != null && gid > 0) {
+                            pendingGroupHighlight = null
+                            groupReadOnly = false
+                            pendingGroupPolls = true
+                            groupChatId = gid
+                        } else {
+                            toast("没能打开全员群")
+                        }
+                    }
+                }
+            },
         )
     }
 

@@ -198,6 +198,10 @@ fun GroupChatScreen(
     highlightMessageId: Long? = null,
     /** 定位完成（或目标已不存在）后回调，由外层清空待高亮状态，避免重复高亮。 */
     onHighlightConsumed: () -> Unit = {},
+    /** 从请离投票流程进入时自动打开群事项面板。 */
+    openPolls: Boolean = false,
+    /** 自动打开事项面板后回调，由外层清空待打开状态，避免再次进入时重复打开。 */
+    onOpenPollsConsumed: () -> Unit = {},
 ) {
     val q = LocalQ.current
     val scope = rememberCoroutineScope()
@@ -210,11 +214,15 @@ fun GroupChatScreen(
     val messages by store.observeGroupMessages(groupId).collectAsStateWithLifecycle(initialValue = emptyList())
     val contacts by store.observeContacts().collectAsStateWithLifecycle(initialValue = emptyList())
     val contactMap = remember(contacts) { contacts.associateBy { it.id } }
+    // 群事项投票：只观察这位成员自己的库，未定案数量直接来自真实投票数据
+    val polls by store.observeGroupPolls(groupId).collectAsStateWithLifecycle(initialValue = emptyList())
+    val openPollCount = polls.count { !it.poll.closed }
 
     var text by rememberSaveable(groupId) { mutableStateOf("") }
     var speakerId by rememberSaveable(groupId) { mutableStateOf<Long?>(null) }
     var speakerSheet by remember { mutableStateOf(false) }
     var manage by remember { mutableStateOf(false) }
+    var pollsOpen by remember(groupId) { mutableStateOf(false) }
     var voiceMode by rememberSaveable { mutableStateOf(false) }
     var stickerOpen by remember { mutableStateOf(false) }
     var holding by remember { mutableStateOf(false) }
@@ -244,6 +252,14 @@ fun GroupChatScreen(
     // 进入群聊（以及停留在群里收到新消息）时把未读清零；只读档案页同样清零
     LaunchedEffect(groupId, readOnly, messages.size) {
         store.markGroupRead(groupId)
+    }
+
+    // 从「请离投票」流程进入：自动打开事项面板（只读档案页不打开）
+    LaunchedEffect(groupId, openPolls) {
+        if (openPolls) {
+            if (!readOnly) pollsOpen = true
+            onOpenPollsConsumed()
+        }
     }
 
     DisposableEffect(groupId) {
@@ -422,6 +438,29 @@ fun GroupChatScreen(
                     }
                 }
                 if (!readOnly) {
+                    // 群事项投票入口：有未定案投票时在图标右上角显示真实数量
+                    Box {
+                        QIconButton(QIcons.poll, { pollsOpen = true }, contentDescription = "群事项投票")
+                        if (openPollCount > 0) {
+                            Box(
+                                Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(top = 4.dp, end = 2.dp)
+                                    .heightIn(min = 16.dp)
+                                    .widthIn(min = 16.dp)
+                                    .clip(CircleShape)
+                                    .background(q.primary)
+                                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    if (openPollCount > 99) "99+" else openPollCount.toString(),
+                                    style = QType.monoSmall.copy(fontSize = 9.sp),
+                                    color = q.onPrimary,
+                                )
+                            }
+                        }
+                    }
                     QIconButton(QIcons.more, { manage = true }, contentDescription = "群管理")
                 }
             }
@@ -699,6 +738,18 @@ fun GroupChatScreen(
 
         viewer?.let { file ->
             ImageViewer(file) { viewer = null }
+        }
+
+        // 群事项投票面板（只读档案页不提供）
+        if (pollsOpen && !readOnly) {
+            GroupPollsPanel(
+                me = me,
+                vault = vault,
+                store = store,
+                groupId = groupId,
+                groupName = group?.name ?: "",
+                onDismiss = { pollsOpen = false },
+            )
         }
     }
 

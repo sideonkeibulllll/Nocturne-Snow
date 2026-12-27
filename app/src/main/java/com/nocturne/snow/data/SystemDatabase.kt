@@ -1,5 +1,6 @@
 package com.nocturne.snow.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
@@ -8,6 +9,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
 import androidx.room.Update
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 /**
@@ -28,6 +31,10 @@ data class Member(
     /** LIGHT / DARK / SYSTEM（个性化外观）。 */
     val mode: String = "SYSTEM",
     val createdAt: Long = 0L,
+    /** 账号密码的 SHA-256 十六进制哈希；空字符串表示未设密码。 */
+    @ColumnInfo(defaultValue = "''") val passwordHash: String = "",
+    /** 是否为管理员：只有管理员可以请离成员、调整管理员。 */
+    @ColumnInfo(defaultValue = "0") val isAdmin: Boolean = false,
 )
 
 @Dao
@@ -51,7 +58,21 @@ interface MemberDao {
     suspend fun delete(id: Long)
 }
 
-@Database(entities = [Member::class], version = 1, exportSchema = false)
+@Database(entities = [Member::class], version = 2, exportSchema = false)
 abstract class SystemDatabase : RoomDatabase() {
     abstract fun memberDao(): MemberDao
+
+    companion object {
+        /** 版本 1 → 2：成员增加账号密码哈希与管理员标记，首位成员（最早住进来的）成为管理员。 */
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `members` ADD COLUMN `passwordHash` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `members` ADD COLUMN `isAdmin` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    "UPDATE `members` SET `isAdmin` = 1 " +
+                        "WHERE `id` = (SELECT `id` FROM `members` ORDER BY `createdAt`, `id` LIMIT 1)",
+                )
+            }
+        }
+    }
 }

@@ -45,6 +45,23 @@ import kotlinx.coroutines.launch
  * 事项投票面板：某段私聊里发起过的事项，分「进行中」「已定案」两组
  * ------------------------------------------------------------------------- */
 
+/** 投票卡片用的通用选项模型：私聊投票与群聊投票共用同一套卡片视觉。 */
+internal data class PollUiOption(
+    val id: Long,
+    val text: String,
+    val count: Int,
+    val voters: List<Long?>,
+)
+
+internal fun PollView.toUiOptions(): List<PollUiOption> = options.map { ov ->
+    PollUiOption(
+        id = ov.option.id,
+        text = ov.option.text,
+        count = ov.count,
+        voters = ov.voters.map { it.voterContactId },
+    )
+}
+
 /**
  * 事项面板（底部弹层）。投票只属于当前成员自己的世界，不写消息、不镜像。
  *
@@ -143,10 +160,18 @@ fun PollsPanel(
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         open.forEach { pv ->
                             PollCard(
-                                pv = pv,
+                                title = pv.poll.title,
+                                multi = pv.poll.multi,
+                                closed = pv.poll.closed,
+                                decidedOptionId = pv.poll.decidedOptionId,
+                                createdAt = pv.poll.createdAt,
+                                totalVotes = pv.totalVotes,
+                                options = pv.toUiOptions(),
                                 voterName = { voterName(it) },
                                 voterTint = { voterTint(it) },
-                                onVote = { ov -> voting = pv to ov },
+                                onVote = { uiOption ->
+                                    pv.options.firstOrNull { it.option.id == uiOption.id }?.let { voting = pv to it }
+                                },
                                 onDecide = { deciding = pv },
                                 onReopen = {},
                                 onDelete = { confirmDelete = pv },
@@ -159,7 +184,13 @@ fun PollsPanel(
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         closed.forEach { pv ->
                             PollCard(
-                                pv = pv,
+                                title = pv.poll.title,
+                                multi = pv.poll.multi,
+                                closed = pv.poll.closed,
+                                decidedOptionId = pv.poll.decidedOptionId,
+                                createdAt = pv.poll.createdAt,
+                                totalVotes = pv.totalVotes,
+                                options = pv.toUiOptions(),
                                 voterName = { voterName(it) },
                                 voterTint = { voterTint(it) },
                                 onVote = {},
@@ -314,35 +345,41 @@ fun PollsPanel(
  * ------------------------------------------------------------------------- */
 
 @Composable
-private fun PollCard(
-    pv: PollView,
+internal fun PollCard(
+    title: String,
+    multi: Boolean,
+    closed: Boolean,
+    decidedOptionId: Long?,
+    createdAt: Long,
+    totalVotes: Int,
+    options: List<PollUiOption>,
     voterName: (Long?) -> String,
     voterTint: (Long?) -> String,
-    onVote: (PollOptionView) -> Unit,
+    onVote: (PollUiOption) -> Unit,
     onDecide: () -> Unit,
     onReopen: () -> Unit,
     onDelete: () -> Unit,
+    footer: (@Composable () -> Unit)? = null,
 ) {
     val q = LocalQ.current
-    val poll = pv.poll
-    val total = pv.totalVotes
+    val total = totalVotes
     var menu by remember { mutableStateOf(false) }
 
     Panel(
         modifier = Modifier.fillMaxWidth(),
         padding = 16.dp,
-        color = if (poll.closed) q.surfaceLow else q.surface,
+        color = if (closed) q.surfaceLow else q.surface,
     ) {
         Row(verticalAlignment = Alignment.Top) {
             Column(Modifier.weight(1f)) {
-                Text(poll.title, style = QType.h3, color = q.ink)
+                Text(title, style = QType.h3, color = q.ink)
                 Row(
                     Modifier.padding(top = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    QTag(if (poll.multi) "多选" else "单选", color = q.inkSoft)
-                    if (poll.closed) QTag("已定案", color = q.success)
+                    QTag(if (multi) "多选" else "单选", color = q.inkSoft)
+                    if (closed) QTag("已定案", color = q.success)
                 }
                 Row(
                     Modifier.padding(top = 6.dp),
@@ -350,7 +387,7 @@ private fun PollCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        "${TimeText.dayLabel(poll.createdAt, System.currentTimeMillis())} ${TimeText.clock(poll.createdAt)}",
+                        "${TimeText.dayLabel(createdAt, System.currentTimeMillis())} ${TimeText.clock(createdAt)}",
                         style = QType.monoSmall,
                         color = q.inkFaint,
                     )
@@ -367,7 +404,7 @@ private fun PollCard(
                     tint = q.inkFaint,
                 )
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    if (!poll.closed) {
+                    if (!closed) {
                         DropdownMenuItem(
                             text = { Text("就这个 · 定案") },
                             onClick = {
@@ -396,19 +433,21 @@ private fun PollCard(
         }
         Spacer(Modifier.height(12.dp))
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            pv.options.forEach { ov ->
+            options.forEach { ov ->
                 PollOptionRow(
-                    ov = ov,
-                    poll = poll,
+                    text = ov.text,
+                    count = ov.count,
+                    voters = ov.voters,
+                    closed = closed,
                     total = total,
-                    decided = poll.closed && poll.decidedOptionId == ov.option.id,
+                    decided = closed && decidedOptionId == ov.id,
                     voterName = voterName,
                     voterTint = voterTint,
                     onClick = { onVote(ov) },
                 )
             }
         }
-        if (!poll.closed) {
+        if (!closed) {
             Text(
                 "点一个选项，选择以谁的身份投票",
                 style = QType.small,
@@ -416,13 +455,16 @@ private fun PollCard(
                 modifier = Modifier.padding(top = 10.dp),
             )
         }
+        footer?.invoke()
     }
 }
 
 @Composable
 private fun PollOptionRow(
-    ov: PollOptionView,
-    poll: Poll,
+    text: String,
+    count: Int,
+    voters: List<Long?>,
+    closed: Boolean,
     total: Int,
     decided: Boolean,
     voterName: (Long?) -> String,
@@ -430,7 +472,7 @@ private fun PollOptionRow(
     onClick: () -> Unit,
 ) {
     val q = LocalQ.current
-    val ratio = if (total > 0) ov.count.toFloat() / total else 0f
+    val ratio = if (total > 0) count.toFloat() / total else 0f
     val shape = RoundedCornerShape(14.dp)
 
     Column(
@@ -439,7 +481,7 @@ private fun PollOptionRow(
             .clip(shape)
             .background(if (decided) q.container else q.surfaceLow)
             .border(1.dp, if (decided) q.primary else q.lineSoft, shape)
-            .clickable(enabled = !poll.closed, onClick = onClick)
+            .clickable(enabled = !closed, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
         Row(
@@ -447,14 +489,14 @@ private fun PollOptionRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                ov.option.text,
+                text,
                 style = QType.sub,
                 color = q.ink,
                 modifier = Modifier.weight(1f),
             )
             if (decided) QTag("定案", color = q.primary, solid = true)
             Text(
-                "${ov.count} 票",
+                "$count 票",
                 style = QType.mono,
                 color = if (decided) q.primary else q.inkSoft,
             )
@@ -473,21 +515,21 @@ private fun PollOptionRow(
                         .fillMaxWidth(ratio.coerceIn(0f, 1f))
                         .height(6.dp)
                         .clip(CircleShape)
-                        .background(if (poll.closed && !decided) q.inkFaint else q.primary),
+                        .background(if (closed && !decided) q.inkFaint else q.primary),
                 )
             }
         }
-        if (ov.voters.isNotEmpty()) {
+        if (voters.isNotEmpty()) {
             Row(
                 Modifier.padding(top = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                ov.voters.forEach { vote ->
-                    Avatar(voterName(vote.voterContactId), voterTint(vote.voterContactId), 22.dp)
+                voters.forEach { voter ->
+                    Avatar(voterName(voter), voterTint(voter), 22.dp)
                 }
                 Text(
-                    ov.voters.joinToString("、") { voterName(it.voterContactId) },
+                    voters.joinToString("、") { voterName(it) },
                     style = QType.small,
                     color = q.inkFaint,
                     maxLines = 1,
@@ -504,9 +546,10 @@ private fun PollOptionRow(
  * ------------------------------------------------------------------------- */
 
 @Composable
-private fun CreatePollSheet(
+internal fun CreatePollSheet(
     busy: Boolean,
     onDismiss: () -> Unit,
+    subtitle: String = "围绕一件事，用「我」或对方的身份各表个态。",
     onCreate: (title: String, options: List<String>, multi: Boolean) -> Unit,
 ) {
     val q = LocalQ.current
@@ -518,7 +561,7 @@ private fun CreatePollSheet(
     QSheet(
         onDismiss = onDismiss,
         title = "发起投票",
-        subtitle = "围绕一件事，用「我」或对方的身份各表个态。",
+        subtitle = subtitle,
     ) {
         Label("标题（必填）")
         QField(
@@ -589,7 +632,7 @@ private fun CreatePollSheet(
  * ------------------------------------------------------------------------- */
 
 @Composable
-private fun IdentityRow(name: String, tint: String, role: String, onClick: () -> Unit) {
+internal fun IdentityRow(name: String, tint: String, role: String, onClick: () -> Unit) {
     val q = LocalQ.current
     val shape = RoundedCornerShape(16.dp)
     Row(

@@ -10,10 +10,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -40,6 +42,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nocturne.snow.data.Member
@@ -77,7 +80,7 @@ fun Modifier.holdToActivate(
     }
 }
 
-/** 身份面板：看到所有成员，但想换成谁，都得按住那一位。 */
+/** 身份面板：看到所有成员，但想换成谁，都得按住那一位；设了密码的成员还要先输对密码。 */
 @Composable
 fun IdentityPanel(
     vault: Vault,
@@ -86,40 +89,111 @@ fun IdentityPanel(
     onSwitch: (Member) -> Unit,
     onEditMember: (Member) -> Unit,
     onNewMember: () -> Unit,
+    onOpenDefaultGroup: () -> Unit = {},
 ) {
     val members by vault.members.collectAsStateWithLifecycle()
     var unread by remember { mutableStateOf<Map<Long, Int>>(emptyMap()) }
     var leaving by remember { mutableStateOf<Member?>(null) }
+    var votePrompt by remember { mutableStateOf<Member?>(null) }
+    var passwordTarget by remember { mutableStateOf<Member?>(null) }
+    var passwordInput by remember { mutableStateOf("") }
     val toast = LocalToast.current
+    val canRemove = current.isAdmin
 
     LaunchedEffect(Unit) { unread = vault.unreadCounts() }
 
-    QSheet(
-        onDismiss = onDismiss,
-        title = "此刻醒着的是「${current.name}」",
-        subtitle = "换身份不是点一下的事。按住另一位成员，等圆环走满，才会换成 TA。",
-    ) {
-        members.forEach { member ->
-            MemberRow(
-                member = member,
-                isCurrent = member.id == current.id,
-                unread = unread[member.id] ?: 0,
-                onEdit = { onEditMember(member) },
-                onLeave = { leaving = member },
-                onHold = { onSwitch(member) },
+    Box(Modifier.fillMaxSize()) {
+        QSheet(
+            onDismiss = onDismiss,
+            title = "此刻醒着的是「${current.name}」",
+            subtitle = "换身份不是点一下的事。按住另一位成员，等圆环走满，才会换成 TA。",
+        ) {
+            if (!canRemove) {
+                InfoBanner(
+                    "只有管理员可以请成员离开",
+                    Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                )
+            }
+            members.forEach { member ->
+                MemberRow(
+                    member = member,
+                    isCurrent = member.id == current.id,
+                    canRemove = canRemove,
+                    unread = unread[member.id] ?: 0,
+                    onEdit = { onEditMember(member) },
+                    onLeave = {
+                        if (System.currentTimeMillis() - member.createdAt > Vault.REMOVAL_VOTE_AGE_MS) {
+                            votePrompt = member
+                        } else {
+                            leaving = member
+                        }
+                    },
+                    onHold = {
+                        if (member.passwordHash.isNotEmpty()) {
+                            passwordInput = ""
+                            passwordTarget = member
+                        } else {
+                            onSwitch(member)
+                        }
+                    },
+                )
+                if (member != members.last()) DividerLine()
+            }
+            Spacer(Modifier.height(16.dp))
+            QButton(
+                "请新成员住进来",
+                onNewMember,
+                variant = BtnVariant.Tonal,
+                icon = QIcons.plus,
+                modifier = Modifier.fillMaxWidth(),
             )
-            if (member != members.last()) DividerLine()
         }
-        Spacer(Modifier.height(16.dp))
-        QButton(
-            "请新成员住进来",
-            onNewMember,
-            variant = BtnVariant.Tonal,
-            icon = QIcons.plus,
-            modifier = Modifier.fillMaxWidth(),
-        )
+
+        /* ---------------- 切换身份前的账号密码 ---------------- */
+        passwordTarget?.let { target ->
+            QSheet(
+                onDismiss = { passwordTarget = null },
+                title = "输入「${target.name}」的账号密码",
+                subtitle = "这位成员设了密码，输入正确才会切换身份。",
+            ) {
+                QField(
+                    value = passwordInput,
+                    onValueChange = { passwordInput = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = "账号密码",
+                    keyboardType = KeyboardType.Password,
+                    password = true,
+                )
+                Spacer(Modifier.height(16.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    QButton(
+                        "取消",
+                        { passwordTarget = null },
+                        variant = BtnVariant.Tonal,
+                        modifier = Modifier.weight(1f),
+                    )
+                    QButton(
+                        "确认切换",
+                        {
+                            if (vault.verifyPassword(target, passwordInput)) {
+                                passwordTarget = null
+                                passwordInput = ""
+                                onSwitch(target)
+                            } else {
+                                toast("密码不对")
+                            }
+                        },
+                        variant = BtnVariant.Filled,
+                        modifier = Modifier.weight(1f),
+                        enabled = passwordInput.isNotEmpty(),
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+        }
     }
 
+    /* ---------------- 直接请离（住了不超过 7 天） ---------------- */
     leaving?.let { target ->
         ConfirmDialog(
             title = "请「${target.name}」离开？",
@@ -127,13 +201,45 @@ fun IdentityPanel(
             confirmText = "请 TA 离开",
             onConfirm = {
                 vault.launch {
-                    val ok = vault.deleteMember(target.id)
+                    val result = runCatching { vault.deleteMemberResult(target.id) }
+                        .getOrDefault(Vault.DeleteMemberResult.NOT_FOUND)
                     withContext(Dispatchers.Main) {
-                        if (!ok) toast("TA 正醒着，或是最后一位成员，不能离开")
+                        when (result) {
+                            Vault.DeleteMemberResult.OK -> toast("「${target.name}」已经离开")
+                            Vault.DeleteMemberResult.NOT_ADMIN -> toast("只有管理员可以请成员离开")
+                            Vault.DeleteMemberResult.SELF -> toast("TA 正醒着，不能离开")
+                            Vault.DeleteMemberResult.LAST_MEMBER -> toast("最后一位成员不能离开")
+                            Vault.DeleteMemberResult.NEEDS_VOTE -> toast("TA 已经住了超过 7 天，需要先在全员群发起投票")
+                            Vault.DeleteMemberResult.NOT_FOUND -> toast("这位成员已经不在了")
+                        }
                     }
                 }
             },
             onDismiss = { leaving = null },
+        )
+    }
+
+    /* ---------------- 住了超过 7 天：去全员群发起投票 ---------------- */
+    votePrompt?.let { target ->
+        ConfirmDialog(
+            title = "「${target.name}」已经住了超过 7 天",
+            body = "TA 已经住了超过 7 天，不能直接请离。需要在「全员群」发起投票，定案为同意后才能执行。",
+            confirmText = "去全员群发起投票",
+            danger = false,
+            onConfirm = {
+                vault.launch {
+                    val id = runCatching { vault.createRemovalPoll(target) }.getOrNull()
+                    withContext(Dispatchers.Main) {
+                        if (id != null && id > 0L) {
+                            toast("已在全员群发起投票")
+                            onOpenDefaultGroup()
+                        } else {
+                            toast("没能发起请离投票，请再试一次")
+                        }
+                    }
+                }
+            },
+            onDismiss = { votePrompt = null },
         )
     }
 }
@@ -142,6 +248,7 @@ fun IdentityPanel(
 private fun MemberRow(
     member: Member,
     isCurrent: Boolean,
+    canRemove: Boolean,
     unread: Int,
     onEdit: () -> Unit,
     onLeave: () -> Unit,
@@ -191,7 +298,19 @@ private fun MemberRow(
         }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
-            Text(member.name, style = QType.sub, color = q.ink, maxLines = 1)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    member.name,
+                    style = QType.sub,
+                    color = q.ink,
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (member.isAdmin) QTag("管理员", color = q.primary)
+            }
             Text(
                 when {
                     isCurrent -> "正在醒着"
@@ -207,14 +326,16 @@ private fun MemberRow(
             QTag("当前")
         } else {
             QIconButton(QIcons.sliders, onEdit, contentDescription = "编辑${member.name}的资料", size = 40.dp, iconSize = 18.dp)
-            QIconButton(
-                QIcons.close,
-                onLeave,
-                contentDescription = "请${member.name}离开",
-                size = 40.dp,
-                iconSize = 18.dp,
-                tint = q.error,
-            )
+            if (canRemove) {
+                QIconButton(
+                    QIcons.close,
+                    onLeave,
+                    contentDescription = "请${member.name}离开",
+                    size = 40.dp,
+                    iconSize = 18.dp,
+                    tint = q.error,
+                )
+            }
         }
     }
 }

@@ -373,6 +373,126 @@ data class PollRow(
 )
 
 /* ----------------------------------------------------------------------------
+ * 群聊事项投票：只属于当前成员自己的世界，不写消息、不镜像、不跨成员共享；
+ * 删群聊时级联清掉群投票、选项与票；targetMemberId 非空表示「请离某位成员」的全员群投票
+ * ------------------------------------------------------------------------- */
+
+@Entity(
+    tableName = "group_polls",
+    foreignKeys = [
+        ForeignKey(
+            entity = Group::class,
+            parentColumns = ["id"],
+            childColumns = ["groupId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [Index("groupId")],
+)
+data class GroupPoll(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val groupId: Long,
+    val title: String,
+    /** 是否多选。 */
+    val multi: Boolean = false,
+    /** 是否已定案（定案后不可再投）。 */
+    val closed: Boolean = false,
+    /** 定案的选项 id；未定案时为 null。 */
+    val decidedOptionId: Long? = null,
+    /** 被请离的成员 id；普通群投票为 null。 */
+    val targetMemberId: Long? = null,
+    val createdAt: Long = 0L,
+) {
+    companion object {
+        const val APPROVE_TEXT = "同意"
+        const val REJECT_TEXT = "反对"
+    }
+}
+
+@Entity(
+    tableName = "group_poll_options",
+    foreignKeys = [
+        ForeignKey(
+            entity = GroupPoll::class,
+            parentColumns = ["id"],
+            childColumns = ["pollId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [Index("pollId")],
+)
+data class GroupPollOption(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val pollId: Long,
+    val text: String,
+    val sortOrder: Int = 0,
+)
+
+@Entity(
+    tableName = "group_poll_votes",
+    foreignKeys = [
+        ForeignKey(
+            entity = GroupPoll::class,
+            parentColumns = ["id"],
+            childColumns = ["pollId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+        ForeignKey(
+            entity = GroupPollOption::class,
+            parentColumns = ["id"],
+            childColumns = ["optionId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [
+        Index("pollId"),
+        Index("optionId"),
+        Index(value = ["pollId", "optionId", "voterContactId"], unique = true),
+    ],
+)
+data class GroupPollVote(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val pollId: Long,
+    val optionId: Long,
+    /** null 表示是「我」投的；否则是群内联系人的 id。 */
+    val voterContactId: Long? = null,
+    val createdAt: Long = 0L,
+)
+
+/** 一个群聊里的一件事项投票：投票本身 + 按顺序排列的选项（含 SQL 统计的票数与投票人）。 */
+data class GroupPollView(
+    val poll: GroupPoll,
+    val options: List<GroupPollOptionView>,
+) {
+    val totalVotes: Int get() = options.sumOf { it.count }
+}
+
+data class GroupPollOptionView(
+    val option: GroupPollOption,
+    val count: Int,
+    val voters: List<GroupPollVote>,
+)
+
+/** 某群聊里所有群投票的扁平查询行：每一行是一个（投票, 选项, 票）组合。 */
+data class GroupPollRow(
+    val pollId: Long,
+    val groupId: Long,
+    val title: String,
+    val multi: Boolean,
+    val closed: Boolean,
+    val decidedOptionId: Long?,
+    val targetMemberId: Long?,
+    val createdAt: Long,
+    val optionId: Long?,
+    val optionText: String?,
+    val sortOrder: Int?,
+    val voteCount: Int,
+    val voteId: Long?,
+    val voterContactId: Long?,
+    val voteCreatedAt: Long?,
+)
+
+/* ----------------------------------------------------------------------------
  * 自定义表情：只属于当前成员自己的世界，图片放在 members/<id>/media/stickers/ 下，
  * 不写 system.db、不跨成员共享；删会话/清空聊天不会删掉仍登记在表情表里的图片
  * ------------------------------------------------------------------------- */
@@ -850,6 +970,72 @@ interface PollDao {
 }
 
 @Dao
+interface GroupPollDao {
+    /**
+     * 观察某个群聊的全部群投票：一条 SQL 同时带出投票、选项、SQL 统计的票数与每张票的投票人，
+     * 结果按投票创建时间倒序、选项顺序、投票时间排序。
+     */
+    @Query(
+        "SELECT p.id AS pollId, p.groupId AS groupId, p.title AS title, " +
+            "p.multi AS multi, p.closed AS closed, p.decidedOptionId AS decidedOptionId, " +
+            "p.targetMemberId AS targetMemberId, p.createdAt AS createdAt, " +
+            "o.id AS optionId, o.text AS optionText, o.sortOrder AS sortOrder, " +
+            "(SELECT COUNT(*) FROM group_poll_votes c WHERE c.pollId = p.id AND c.optionId = o.id) AS voteCount, " +
+            "v.id AS voteId, v.voterContactId AS voterContactId, v.createdAt AS voteCreatedAt " +
+            "FROM group_polls p " +
+            "LEFT JOIN group_poll_options o ON o.pollId = p.id " +
+            "LEFT JOIN group_poll_votes v ON v.optionId = o.id " +
+            "WHERE p.groupId = :groupId " +
+            "ORDER BY p.createdAt DESC, p.id DESC, o.sortOrder, o.id, v.createdAt, v.id",
+    )
+    fun observePollRows(groupId: Long): Flow<List<GroupPollRow>>
+
+    @Query("SELECT * FROM group_polls WHERE id = :id")
+    suspend fun byId(id: Long): GroupPoll?
+
+    @Query("SELECT * FROM group_poll_options WHERE id = :id")
+    suspend fun optionById(id: Long): GroupPollOption?
+
+    @Insert
+    suspend fun insertPoll(poll: GroupPoll): Long
+
+    @Insert
+    suspend fun insertOptions(options: List<GroupPollOption>)
+
+    @Update
+    suspend fun updatePoll(poll: GroupPoll)
+
+    @Query("DELETE FROM group_polls WHERE id = :id")
+    suspend fun deletePoll(id: Long)
+
+    /** 同一身份对同一选项是否已有票（NULL 安全比较）。 */
+    @Query(
+        "SELECT EXISTS(SELECT 1 FROM group_poll_votes WHERE pollId = :pollId AND optionId = :optionId " +
+            "AND voterContactId IS :voterContactId)",
+    )
+    suspend fun hasVote(pollId: Long, optionId: Long, voterContactId: Long?): Boolean
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertVote(vote: GroupPollVote): Long
+
+    @Query(
+        "DELETE FROM group_poll_votes WHERE pollId = :pollId AND optionId = :optionId " +
+            "AND voterContactId IS :voterContactId",
+    )
+    suspend fun deleteVote(pollId: Long, optionId: Long, voterContactId: Long?)
+
+    @Query("DELETE FROM group_poll_votes WHERE pollId = :pollId AND voterContactId IS :voterContactId")
+    suspend fun deleteVoterVotes(pollId: Long, voterContactId: Long?)
+
+    /** 某群里是否存在针对某位成员、已定案且定案选项文字为 [optionText] 的群投票。 */
+    @Query(
+        "SELECT EXISTS(SELECT 1 FROM group_polls p JOIN group_poll_options o ON o.id = p.decidedOptionId " +
+            "WHERE p.groupId = :groupId AND p.targetMemberId = :targetMemberId AND p.closed = 1 AND o.text = :optionText)",
+    )
+    suspend fun hasDecidedOptionText(groupId: Long, targetMemberId: Long, optionText: String): Boolean
+}
+
+@Dao
 interface StickerDao {
     @Query("SELECT * FROM stickers ORDER BY createdAt DESC, id DESC")
     fun observeAll(): Flow<List<Sticker>>
@@ -916,10 +1102,11 @@ interface MomentDao {
         Group::class, GroupMember::class, GroupMessage::class,
         ArchivedConversation::class, ArchivedGroup::class,
         Poll::class, PollOption::class, PollVote::class,
+        GroupPoll::class, GroupPollOption::class, GroupPollVote::class,
         Sticker::class,
         Moment::class, MomentLike::class, MomentComment::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = false,
 )
 abstract class MemberDatabase : RoomDatabase() {
@@ -928,6 +1115,7 @@ abstract class MemberDatabase : RoomDatabase() {
     abstract fun messageDao(): MessageDao
     abstract fun groupDao(): GroupDao
     abstract fun pollDao(): PollDao
+    abstract fun groupPollDao(): GroupPollDao
     abstract fun stickerDao(): StickerDao
     abstract fun momentDao(): MomentDao
 
@@ -1095,8 +1283,44 @@ abstract class MemberDatabase : RoomDatabase() {
             }
         }
 
+        /** 版本 7 → 8：新增群聊事项投票三张表，只建表不动旧数据；删群聊时级联清掉群投票。 */
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `group_polls` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`groupId` INTEGER NOT NULL, `title` TEXT NOT NULL, " +
+                        "`multi` INTEGER NOT NULL, `closed` INTEGER NOT NULL, " +
+                        "`decidedOptionId` INTEGER, `targetMemberId` INTEGER, `createdAt` INTEGER NOT NULL, " +
+                        "FOREIGN KEY(`groupId`) REFERENCES `groups`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_group_polls_groupId` ON `group_polls` (`groupId`)")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `group_poll_options` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`pollId` INTEGER NOT NULL, `text` TEXT NOT NULL, `sortOrder` INTEGER NOT NULL, " +
+                        "FOREIGN KEY(`pollId`) REFERENCES `group_polls`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_group_poll_options_pollId` ON `group_poll_options` (`pollId`)")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `group_poll_votes` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`pollId` INTEGER NOT NULL, `optionId` INTEGER NOT NULL, " +
+                        "`voterContactId` INTEGER, `createdAt` INTEGER NOT NULL, " +
+                        "FOREIGN KEY(`pollId`) REFERENCES `group_polls`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE, " +
+                        "FOREIGN KEY(`optionId`) REFERENCES `group_poll_options`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_group_poll_votes_pollId` ON `group_poll_votes` (`pollId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_group_poll_votes_optionId` ON `group_poll_votes` (`optionId`)")
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_group_poll_votes_pollId_optionId_voterContactId` " +
+                        "ON `group_poll_votes` (`pollId`, `optionId`, `voterContactId`)",
+                )
+            }
+        }
+
         val MIGRATIONS: Array<Migration> =
-            arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
+            arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
     }
 }
 
