@@ -33,6 +33,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -99,8 +100,15 @@ fun MemberSpace(
     LaunchedEffect(editor) { saving = false }
     val gate by vault.gate.collectAsStateWithLifecycle()
     val members by vault.members.collectAsStateWithLifecycle()
+    // 外部分享进来的图片：选好收件人之前一直挂着，盖在所有页面之上
+    val pendingShare by vault.pendingShare.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val toast = LocalToast.current
+
+    // 有外部分享进来时先收起正在编辑的弹窗，让「发给谁」浮在最上面
+    LaunchedEffect(pendingShare) {
+        if (pendingShare != null) editor = null
+    }
 
     SideEffect {
         if (chatId != null) lastChatId = chatId
@@ -629,6 +637,54 @@ fun MemberSpace(
                 )
             },
         )
+    }
+
+    // 外部分享：先选收件人，再以当前醒着的成员身份发送图片，随后收起所有覆盖页并打开与 TA 的聊天
+    pendingShare?.let { shareUri ->
+        key(shareUri) {
+            SharePickSheet(
+                vault = vault,
+                member = member,
+                store = store,
+                uri = shareUri,
+                onCancel = { vault.setPendingShare(null) },
+                onSent = { contact, conversationId, ok ->
+                    vault.setPendingShare(null)
+                    archiveOpen = false
+                    searchOpen = false
+                    selfProfile = false
+                    settingsOpen = false
+                    keptOpen = false
+                    momentsOpen = false
+                    contactProfileId = null
+                    groupChatId = null
+                    pendingChatHighlight = null
+                    panel = false
+                    groupCreating = false
+                    editor = null
+                    tab = 0
+                    vault.launch {
+                        val archived = runCatching { store.isConversationArchived(conversationId) }.getOrDefault(false)
+                        withContext(Dispatchers.Main) {
+                            chatReadOnly = archived
+                            chatId = conversationId
+                            if (ok) {
+                                toast("已发给「${contact.name}」")
+                            } else {
+                                val gone = runCatching { vault.isContactDeparted(conversationId) }.getOrDefault(false)
+                                toast(
+                                    if (gone) {
+                                        "TA 已经离开，消息发不出去"
+                                    } else {
+                                        "这张图片没有发出去，可以点气泡上的「重发」再试一次"
+                                    },
+                                )
+                            }
+                        }
+                    }
+                },
+            )
+        }
     }
 }
 

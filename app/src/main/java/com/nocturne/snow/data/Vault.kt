@@ -65,6 +65,15 @@ class Vault(context: Context) {
     /** 空间名：整个应用共用的软件名，改了之后所有页面立即跟着变。 */
     val systemName: StateFlow<String> = _systemName
 
+    private val _pendingShare = MutableStateFlow<Uri?>(null)
+    /** 外部分享进来、还没选好收件人的图片 Uri；null 表示没有待处理的分享。 */
+    val pendingShare: StateFlow<Uri?> = _pendingShare
+
+    /** 记下待发送的外部分享图片；传 null 表示取消或已处理完。 */
+    fun setPendingShare(uri: Uri?) {
+        _pendingShare.value = uri
+    }
+
     /** 已打开的成员世界（按最近使用淘汰，当前成员永不被淘汰）。 */
     private val cache = LinkedHashMap<Long, MemberStore>(4, 0.75f, true)
 

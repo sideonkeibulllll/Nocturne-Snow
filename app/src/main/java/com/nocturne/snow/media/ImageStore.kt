@@ -89,6 +89,27 @@ object ImageStore {
         override fun sizeOf(key: String, value: Bitmap): Int = maxOf(1, value.byteCount / (1024 * 1024))
     }
 
+    /** 把外部分享进来的 Uri 解成小尺寸预览位图（只用于选择收件人时的缩略图）。 */
+    suspend fun loadUri(context: Context, uri: Uri, targetPx: Int = 480): Bitmap = withContext(Dispatchers.IO) {
+        val resolver = context.contentResolver
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val source = ImageDecoder.createSource(resolver, uri)
+            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                val sample = maxOf(1, maxOf(info.size.width, info.size.height) / targetPx)
+                decoder.setTargetSampleSize(sample)
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            }
+        } else {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            var sample = 1
+            while (maxOf(bounds.outWidth, bounds.outHeight) / sample > targetPx) sample *= 2
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                ?: throw IOException("无法读取这张图片")
+        }
+    }
+
     suspend fun load(file: File, targetPx: Int = 1440): Bitmap = withContext(Dispatchers.IO) {
         val key = "${file.absolutePath}:${file.length()}"
         cache.get(key)?.let { return@withContext it }
