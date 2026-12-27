@@ -105,7 +105,7 @@ fun ContactEditor(
 }
 
 @Composable
-private fun Label(text: String) {
+internal fun Label(text: String) {
     val q = LocalQ.current
     Text(text, style = QType.label, color = q.inkSoft, modifier = Modifier.padding(top = 12.dp, bottom = 6.dp))
 }

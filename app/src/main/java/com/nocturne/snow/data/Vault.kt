@@ -82,7 +82,9 @@ class Vault(context: Context) {
 
     private fun open(member: Member): MemberStore = synchronized(cache) {
         cache[member.id]?.let { return it }
-        val db = Room.databaseBuilder(app, MemberDatabase::class.java, dbName(member.id)).build()
+        val db = Room.databaseBuilder(app, MemberDatabase::class.java, dbName(member.id))
+            .addMigrations(*MemberDatabase.MIGRATIONS)
+            .build()
         val store = MemberStore(member.id, db, File(File(app.filesDir, "members/${member.id}"), "media"))
         cache[member.id] = store
         while (cache.size > 3) {
@@ -219,6 +221,47 @@ class Vault(context: Context) {
             true
         } catch (e: Exception) {
             store.markFailed(messageId)
+            false
+        }
+    }
+
+    /* ------------------------------------------------------------------ 群聊发送 */
+
+    /** 群聊只属于当前成员自己的世界，不镜像给其他成员。 */
+    suspend fun sendGroup(groupId: Long, speakAs: Long?, content: Content): Result<GroupMessage> =
+        withContext(Dispatchers.IO) {
+            val store = _store.value ?: return@withContext Result.failure(IllegalStateException("没有醒着的成员"))
+            runCatching {
+                store.insertGroupMessage(groupId, speakAs, content, System.currentTimeMillis())
+            }
+        }
+
+    suspend fun sendGroupImage(groupId: Long, speakAs: Long?, uri: Uri): Boolean =
+        withContext(Dispatchers.IO) {
+            val store = _store.value ?: return@withContext false
+            val pending = store.insertGroupPending(
+                groupId,
+                speakAs,
+                Message.KIND_IMAGE,
+                uri.toString(),
+                System.currentTimeMillis(),
+            )
+            finishGroupImage(store, pending)
+        }
+
+    suspend fun retryGroupImage(messageId: Long): Boolean = withContext(Dispatchers.IO) {
+        val store = _store.value ?: return@withContext false
+        finishGroupImage(store, messageId)
+    }
+
+    private suspend fun finishGroupImage(store: MemberStore, messageId: Long): Boolean {
+        return try {
+            val pending = store.groupMessage(messageId) ?: return false
+            val file = ImageStore.import(app, Uri.parse(pending.text))
+            store.finalizeGroup(messageId, Content.Image(file), System.currentTimeMillis())
+            true
+        } catch (e: Exception) {
+            store.markGroupFailed(messageId)
             false
         }
     }

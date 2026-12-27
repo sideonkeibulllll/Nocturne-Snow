@@ -67,16 +67,23 @@ fun MemberSpace(
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var chatId by rememberSaveable { mutableStateOf<Long?>(null) }
     var lastChatId by remember { mutableStateOf<Long?>(null) }
+    var groupChatId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var lastGroupId by remember { mutableStateOf<Long?>(null) }
     var panel by remember { mutableStateOf(false) }
     var editor by remember { mutableStateOf<EditorRequest?>(null) }
     var saving by remember { mutableStateOf(false) }
+    var groupCreating by remember { mutableStateOf(false) }
+    var creatingGroup by remember { mutableStateOf(false) }
     LaunchedEffect(editor) { saving = false }
     val gate by vault.gate.collectAsStateWithLifecycle()
     val members by vault.members.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val toast = LocalToast.current
 
-    SideEffect { if (chatId != null) lastChatId = chatId }
+    SideEffect {
+        if (chatId != null) lastChatId = chatId
+        if (groupChatId != null) lastGroupId = groupChatId
+    }
 
     val gateLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK) panel = true
@@ -111,8 +118,10 @@ fun MemberSpace(
                         store = store,
                         onOpenPanel = { requestPanel() },
                         onOpenChat = { chatId = it },
+                        onOpenGroup = { groupChatId = it },
                         onGoContacts = { tab = 1 },
                         onNewMember = { editor = EditorRequest.NewMember },
+                        onNewGroup = { groupCreating = true },
                         vault = vault,
                     )
                     1 -> ContactsTab(
@@ -153,6 +162,52 @@ fun MemberSpace(
                 onBack = { chatId = null },
             )
         }
+    }
+
+    // 群聊页同样从右侧滑入，盖住标签页
+    AnimatedVisibility(
+        visible = groupChatId != null,
+        enter = slideInHorizontally(tween(380, easing = QEase.emphasized)) { it } + fadeIn(tween(200)),
+        exit = slideOutHorizontally(tween(220, easing = QEase.accel)) { it } + fadeOut(tween(160)),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        val gid = groupChatId ?: lastGroupId
+        if (gid != null) {
+            GroupChatScreen(
+                vault = vault,
+                me = member,
+                store = store,
+                groupId = gid,
+                onBack = { groupChatId = null },
+            )
+        }
+    }
+
+    if (groupCreating) {
+        GroupCreateSheet(
+            store = store,
+            onDismiss = { if (!creatingGroup) groupCreating = false },
+            busy = creatingGroup,
+            onCreate = { name, tint, contactIds ->
+                if (!creatingGroup) {
+                    creatingGroup = true
+                    val trimmed = name.trim()
+                    vault.launch {
+                        val id = runCatching { store.createGroup(trimmed, tint, contactIds) }.getOrNull()
+                        withContext(Dispatchers.Main) {
+                            creatingGroup = false
+                            if (id != null && id > 0) {
+                                groupCreating = false
+                                groupChatId = id
+                                toast("群聊「$trimmed」建好了")
+                            } else {
+                                toast("没能建群，名字不能为空或写入失败")
+                            }
+                        }
+                    }
+                }
+            },
+        )
     }
 
     if (panel) {

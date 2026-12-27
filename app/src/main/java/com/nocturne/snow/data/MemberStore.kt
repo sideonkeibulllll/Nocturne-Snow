@@ -21,6 +21,7 @@ class MemberStore(
     private val contacts = db.contactDao()
     private val conversations = db.conversationDao()
     private val messages = db.messageDao()
+    private val groups = db.groupDao()
 
     fun observeContacts(): Flow<List<Contact>> = contacts.observeAll()
     fun observeConversations(): Flow<List<ConversationRow>> = conversations.observeAll()
@@ -274,6 +275,162 @@ class MemberStore(
     }
 
     fun mediaFile(name: String): File = File(mediaDir, name)
+
+    /* ------------------------------------------------------------------ 群聊 */
+
+    fun observeGroups(): Flow<List<GroupRow>> = groups.observeAll()
+    fun observeGroup(id: Long): Flow<Group?> = groups.observe(id)
+    fun observeGroupMembers(groupId: Long): Flow<List<Contact>> = groups.observeMembers(groupId)
+    fun observeGroupMessages(groupId: Long): Flow<List<GroupMessage>> = groups.observeMessages(groupId)
+
+    suspend fun group(id: Long): Group? = groups.byId(id)
+    suspend fun groupMessage(id: Long): GroupMessage? = groups.message(id)
+    suspend fun groupMemberIds(groupId: Long): List<Long> = groups.memberIds(groupId)
+
+    suspend fun createGroup(name: String, tint: String, contactIds: List<Long>): Long {
+        var id = 0L
+        db.withTransaction {
+            id = groups.insert(Group(name = name.trim(), tint = tint, createdAt = System.currentTimeMillis()))
+            val ids = contactIds.distinct()
+            if (ids.isNotEmpty()) groups.insertMembers(ids.map { GroupMember(id, it) })
+        }
+        return id
+    }
+
+    suspend fun updateGroup(group: Group) = groups.update(group)
+
+    suspend fun setGroupPinned(groupId: Long, pinned: Boolean) {
+        val g = groups.byId(groupId) ?: return
+        groups.update(g.copy(pinned = pinned))
+    }
+
+    suspend fun addGroupMembers(groupId: Long, contactIds: List<Long>) {
+        val ids = contactIds.distinct()
+        if (ids.isNotEmpty()) groups.insertMembers(ids.map { GroupMember(groupId, it) })
+    }
+
+    suspend fun removeGroupMember(groupId: Long, contactId: Long) {
+        groups.removeMember(groupId, contactId)
+    }
+
+    private suspend fun speakerLabel(contactId: Long?): String =
+        if (contactId == null) "我" else contacts.byId(contactId)?.name ?: "已离开的成员"
+
+    private fun groupPreview(kind: String, text: String): String = when (kind) {
+        Message.KIND_IMAGE -> "[图片]"
+        Message.KIND_VOICE -> "[语音]"
+        else -> text
+    }
+
+    suspend fun insertGroupMessage(
+        groupId: Long,
+        senderContactId: Long?,
+        content: Content,
+        createdAt: Long,
+        status: String = Message.STATUS_SENT,
+    ): GroupMessage {
+        var insertedId = 0L
+        db.withTransaction {
+            val mediaName = when (content) {
+                is Content.Image -> houseFile(content.file, "jpg")
+                is Content.Voice -> houseFile(content.file, "m4a")
+                is Content.Text -> null
+            }
+            val kind = when (content) {
+                is Content.Text -> Message.KIND_TEXT
+                is Content.Image -> Message.KIND_IMAGE
+                is Content.Voice -> Message.KIND_VOICE
+            }
+            val text = (content as? Content.Text)?.text ?: ""
+            val duration = (content as? Content.Voice)?.durationMs ?: 0
+            insertedId = groups.insertMessage(
+                GroupMessage(
+                    groupId = groupId,
+                    senderContactId = senderContactId,
+                    kind = kind,
+                    text = text,
+                    media = mediaName,
+                    durationMs = duration,
+                    createdAt = createdAt,
+                    status = status,
+                ),
+            )
+            val who = speakerLabel(senderContactId)
+            groups.byId(groupId)?.let {
+                groups.update(it.copy(lastText = "$who：${groupPreview(kind, text)}", lastAt = createdAt))
+            }
+        }
+        return groups.message(insertedId)!!
+    }
+
+    /** 群聊图片先登记「发送中」占位，落盘后由 [finalizeGroup] 补全。 */
+    suspend fun insertGroupPending(groupId: Long, senderContactId: Long?, kind: String, placeholder: String, createdAt: Long): Long {
+        var id = 0L
+        db.withTransaction {
+            id = groups.insertMessage(
+                GroupMessage(
+                    groupId = groupId,
+                    senderContactId = senderContactId,
+                    kind = kind,
+                    text = placeholder,
+                    createdAt = createdAt,
+                    status = Message.STATUS_SENDING,
+                ),
+            )
+            val who = speakerLabel(senderContactId)
+            groups.byId(groupId)?.let { groups.update(it.copy(lastText = "$who：…", lastAt = createdAt)) }
+        }
+        return id
+    }
+
+    suspend fun finalizeGroup(messageId: Long, content: Content, createdAt: Long) {
+        val m = groups.message(messageId) ?: return
+        val mediaName = when (content) {
+            is Content.Image -> houseFile(content.file, "jpg")
+            is Content.Voice -> houseFile(content.file, "m4a")
+            is Content.Text -> null
+        }
+        val kind = when (content) {
+            is Content.Text -> Message.KIND_TEXT
+            is Content.Image -> Message.KIND_IMAGE
+            is Content.Voice -> Message.KIND_VOICE
+        }
+        val text = (content as? Content.Text)?.text ?: ""
+        val duration = (content as? Content.Voice)?.durationMs ?: 0
+        db.withTransaction {
+            groups.updateMessage(
+                m.copy(
+                    kind = kind,
+                    text = text,
+                    media = mediaName,
+                    durationMs = duration,
+                    createdAt = createdAt,
+                    status = Message.STATUS_SENT,
+                ),
+            )
+            val who = speakerLabel(m.senderContactId)
+            groups.byId(m.groupId)?.let {
+                groups.update(it.copy(lastText = "$who：${groupPreview(kind, text)}", lastAt = createdAt))
+            }
+        }
+    }
+
+    suspend fun markGroupFailed(messageId: Long) {
+        groups.message(messageId)?.let { groups.updateMessage(it.copy(status = Message.STATUS_FAILED)) }
+    }
+
+    suspend fun groupMediaOf(groupId: Long): List<String> = groups.mediaOf(groupId)
+
+    suspend fun clearGroupMessages(groupId: Long) {
+        db.withTransaction {
+            groups.deleteMessages(groupId)
+            groups.byId(groupId)?.let { groups.update(it.copy(lastText = "", lastAt = 0L, unread = 0)) }
+        }
+    }
+
+    suspend fun deleteGroup(groupId: Long) {
+        db.withTransaction { groups.delete(groupId) }
+    }
 
     /** 把一份媒体文件复制到另一位成员的媒体目录，返回那边的文件名（同名）。 */
     fun copyMediaIn(source: File): String {

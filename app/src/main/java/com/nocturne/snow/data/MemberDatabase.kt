@@ -7,11 +7,14 @@ import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.Insert
+import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
 import androidx.room.Update
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 import java.io.File
 
@@ -105,6 +108,82 @@ data class ConversationRow(
     val cMemberId: Long?,
 )
 
+/* ----------------------------------------------------------------------------
+ * 群聊：只属于当前成员自己的世界，不镜像、不跨成员共享
+ * ------------------------------------------------------------------------- */
+
+@Entity(tableName = "groups")
+data class Group(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val name: String,
+    /** 群头像用的强调色 id。 */
+    val tint: String = "qinglan",
+    val pinned: Boolean = false,
+    val unread: Int = 0,
+    /** 会话列表里的最后一句预览：`发言人：内容`。 */
+    val lastText: String = "",
+    val lastAt: Long = 0L,
+    val createdAt: Long = 0L,
+)
+
+@Entity(
+    tableName = "group_members",
+    primaryKeys = ["groupId", "contactId"],
+    foreignKeys = [
+        ForeignKey(
+            entity = Group::class,
+            parentColumns = ["id"],
+            childColumns = ["groupId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+        ForeignKey(
+            entity = Contact::class,
+            parentColumns = ["id"],
+            childColumns = ["contactId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [Index("groupId"), Index("contactId")],
+)
+data class GroupMember(
+    val groupId: Long,
+    val contactId: Long,
+)
+
+@Entity(
+    tableName = "group_messages",
+    foreignKeys = [
+        ForeignKey(
+            entity = Group::class,
+            parentColumns = ["id"],
+            childColumns = ["groupId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [Index("groupId")],
+)
+data class GroupMessage(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val groupId: Long,
+    /** null 表示是「我」发的；否则是群内某位联系人发的。 */
+    val senderContactId: Long?,
+    /** TEXT / IMAGE / VOICE */
+    val kind: String,
+    val text: String = "",
+    val media: String? = null,
+    val durationMs: Int = 0,
+    val createdAt: Long,
+    val status: String = Message.STATUS_SENT,
+) {
+    val fromMe: Boolean get() = senderContactId == null
+}
+
+/** 群聊列表行：群资料 + 真实成员数。 */
+data class GroupRow(
+    @Embedded val group: Group,
+    val memberCount: Int,
+)
+
 @Dao
 interface ContactDao {
     @Query("SELECT * FROM contacts ORDER BY (memberId IS NULL), createdAt, id")
@@ -184,15 +263,113 @@ interface MessageDao {
     suspend fun deleteOf(conversationId: Long)
 }
 
+@Dao
+interface GroupDao {
+    @Query(
+        "SELECT g.*, (SELECT COUNT(*) FROM group_members gm WHERE gm.groupId = g.id) AS memberCount " +
+            "FROM groups g ORDER BY g.pinned DESC, g.lastAt DESC, g.id DESC",
+    )
+    fun observeAll(): Flow<List<GroupRow>>
+
+    @Query("SELECT * FROM groups WHERE id = :id")
+    fun observe(id: Long): Flow<Group?>
+
+    @Query("SELECT * FROM groups WHERE id = :id")
+    suspend fun byId(id: Long): Group?
+
+    @Query("SELECT * FROM groups ORDER BY id")
+    suspend fun all(): List<Group>
+
+    @Insert
+    suspend fun insert(group: Group): Long
+
+    @Update
+    suspend fun update(group: Group)
+
+    @Query("DELETE FROM groups WHERE id = :id")
+    suspend fun delete(id: Long)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertMembers(members: List<GroupMember>)
+
+    @Query("DELETE FROM group_members WHERE groupId = :groupId AND contactId = :contactId")
+    suspend fun removeMember(groupId: Long, contactId: Long)
+
+    @Query(
+        "SELECT c.* FROM contacts c INNER JOIN group_members gm ON gm.contactId = c.id " +
+            "WHERE gm.groupId = :groupId ORDER BY gm.rowid",
+    )
+    fun observeMembers(groupId: Long): Flow<List<Contact>>
+
+    @Query(
+        "SELECT c.id FROM contacts c INNER JOIN group_members gm ON gm.contactId = c.id WHERE gm.groupId = :groupId",
+    )
+    suspend fun memberIds(groupId: Long): List<Long>
+
+    @Query("SELECT * FROM group_messages WHERE groupId = :groupId ORDER BY createdAt, id")
+    fun observeMessages(groupId: Long): Flow<List<GroupMessage>>
+
+    @Query("SELECT * FROM group_messages WHERE id = :id")
+    suspend fun message(id: Long): GroupMessage?
+
+    @Insert
+    suspend fun insertMessage(message: GroupMessage): Long
+
+    @Update
+    suspend fun updateMessage(message: GroupMessage)
+
+    @Query("DELETE FROM group_messages WHERE groupId = :groupId")
+    suspend fun deleteMessages(groupId: Long)
+
+    @Query("SELECT media FROM group_messages WHERE groupId = :groupId AND media IS NOT NULL")
+    suspend fun mediaOf(groupId: Long): List<String>
+}
+
 @Database(
-    entities = [Contact::class, Conversation::class, Message::class],
-    version = 1,
+    entities = [Contact::class, Conversation::class, Message::class, Group::class, GroupMember::class, GroupMessage::class],
+    version = 2,
     exportSchema = false,
 )
 abstract class MemberDatabase : RoomDatabase() {
     abstract fun contactDao(): ContactDao
     abstract fun conversationDao(): ConversationDao
     abstract fun messageDao(): MessageDao
+    abstract fun groupDao(): GroupDao
+
+    companion object {
+        /** 版本 1 → 2：新增群聊三张表，只建表不动旧数据。 */
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `groups` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`name` TEXT NOT NULL, `tint` TEXT NOT NULL, " +
+                        "`pinned` INTEGER NOT NULL, `unread` INTEGER NOT NULL, " +
+                        "`lastText` TEXT NOT NULL, `lastAt` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL)",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `group_members` (" +
+                        "`groupId` INTEGER NOT NULL, `contactId` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`groupId`, `contactId`), " +
+                        "FOREIGN KEY(`groupId`) REFERENCES `groups`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE, " +
+                        "FOREIGN KEY(`contactId`) REFERENCES `contacts`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_group_members_groupId` ON `group_members` (`groupId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_group_members_contactId` ON `group_members` (`contactId`)")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `group_messages` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`groupId` INTEGER NOT NULL, `senderContactId` INTEGER, " +
+                        "`kind` TEXT NOT NULL, `text` TEXT NOT NULL, `media` TEXT, " +
+                        "`durationMs` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `status` TEXT NOT NULL, " +
+                        "FOREIGN KEY(`groupId`) REFERENCES `groups`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_group_messages_groupId` ON `group_messages` (`groupId`)")
+            }
+        }
+
+        val MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2)
+    }
 }
 
 /** 一次要发出去的内容；媒体文件此时还在临时目录，入库时才搬进成员自己的媒体目录。 */

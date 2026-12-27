@@ -1,0 +1,950 @@
+package com.nocturne.snow.ui
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nocturne.snow.data.Contact
+import com.nocturne.snow.data.Content
+import com.nocturne.snow.data.Group
+import com.nocturne.snow.data.GroupMessage
+import com.nocturne.snow.data.Member
+import com.nocturne.snow.data.MemberStore
+import com.nocturne.snow.data.Message
+import com.nocturne.snow.data.Vault
+import com.nocturne.snow.media.VoicePlayer
+import com.nocturne.snow.media.VoiceRecorder
+import com.nocturne.snow.theme.LocalQ
+import com.nocturne.snow.theme.QIcons
+import com.nocturne.snow.theme.QType
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+/* ----------------------------------------------------------------------------
+ * 建群面板
+ * ------------------------------------------------------------------------- */
+
+@Composable
+fun GroupCreateSheet(
+    store: MemberStore,
+    onDismiss: () -> Unit,
+    busy: Boolean,
+    onCreate: (name: String, tint: String, contactIds: List<Long>) -> Unit,
+) {
+    val q = LocalQ.current
+    val contacts by store.observeContacts().collectAsStateWithLifecycle(initialValue = emptyList())
+    var name by remember { mutableStateOf("") }
+    var tint by remember { mutableStateOf("qinglan") }
+    var picked by remember { mutableStateOf(setOf<Long>()) }
+
+    QSheet(
+        onDismiss = onDismiss,
+        title = "新建群聊",
+        subtitle = "从通讯录里挑几位，围在一处说话。",
+    ) {
+        Label("群名")
+        QField(name, { name = it }, Modifier.fillMaxWidth(), placeholder = "给这个群起个名字")
+        Label("群头像色")
+        SwatchRow(tint) { tint = it }
+        Label("选成员（至少 1 位）")
+        if (contacts.isEmpty()) {
+            Text("通讯录里还没有联系人，先去添加一位吧。", style = QType.small, color = q.inkFaint)
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                contacts.forEach { contact ->
+                    val on = contact.id in picked
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable {
+                                picked = if (on) picked - contact.id else picked + contact.id
+                            }
+                            .padding(horizontal = 4.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Avatar(contact.name, contact.tint, 36.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            contact.name,
+                            style = QType.sub,
+                            color = q.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Box(
+                            Modifier
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .background(if (on) q.primary else q.surfaceLow)
+                                .border(1.dp, if (on) q.primary else q.line, CircleShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (on) Icon(QIcons.check, contentDescription = "已选", tint = q.onPrimary, modifier = Modifier.size(14.dp))
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(20.dp))
+        QButton(
+            "建群",
+            { onCreate(name, tint, picked.toList()) },
+            variant = BtnVariant.Filled,
+            modifier = Modifier.fillMaxWidth(),
+            enabled = name.isNotBlank() && picked.isNotEmpty() && !busy,
+        )
+    }
+}
+
+/* ----------------------------------------------------------------------------
+ * 群聊天页
+ * ------------------------------------------------------------------------- */
+
+@Composable
+fun GroupChatScreen(
+    vault: Vault,
+    me: Member,
+    store: MemberStore,
+    groupId: Long,
+    onBack: () -> Unit,
+) {
+    val q = LocalQ.current
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val toast = LocalToast.current
+
+    val group by store.observeGroup(groupId).collectAsStateWithLifecycle(initialValue = null)
+    val members by store.observeGroupMembers(groupId).collectAsStateWithLifecycle(initialValue = emptyList())
+    val messages by store.observeGroupMessages(groupId).collectAsStateWithLifecycle(initialValue = emptyList())
+    val contacts by store.observeContacts().collectAsStateWithLifecycle(initialValue = emptyList())
+    val contactMap = remember(contacts) { contacts.associateBy { it.id } }
+
+    var text by rememberSaveable(groupId) { mutableStateOf("") }
+    var speakerId by rememberSaveable(groupId) { mutableStateOf<Long?>(null) }
+    var speakerSheet by remember { mutableStateOf(false) }
+    var manage by remember { mutableStateOf(false) }
+    var voiceMode by rememberSaveable { mutableStateOf(false) }
+    var holding by remember { mutableStateOf(false) }
+    var cancelArmed by remember { mutableStateOf(false) }
+    var viewer by remember { mutableStateOf<File?>(null) }
+    var confirm by remember { mutableStateOf<String?>(null) }
+
+    val player = remember { VoicePlayer(context, scope) }
+    val recorder = remember { VoiceRecorder(context, scope) }
+    val level by recorder.level.collectAsStateWithLifecycle()
+    val elapsed by recorder.elapsedMs.collectAsStateWithLifecycle()
+
+    // 发言人被移出群聊后自动回到「我」
+    val speakerValid = speakerId == null || members.any { it.id == speakerId }
+    LaunchedEffect(speakerValid) { if (!speakerValid) speakerId = null }
+    val speaker = if (speakerValid) speakerId else null
+    val speakerState = rememberUpdatedState(speaker)
+
+    DisposableEffect(groupId) {
+        onDispose {
+            player.stop()
+            recorder.cancel()
+        }
+    }
+
+    BackHandler(enabled = viewer != null) { viewer = null }
+    BackHandler { onBack() }
+
+    fun hasMic() =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) voiceMode = true else toast("没有拿到麦克风权限，暂时发不了语音")
+    }
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val ok = vault.sendGroupImage(groupId, speakerState.value, uri)
+                if (!ok) toast("这张图片没有发出去，点气泡上的「重发」再试一次")
+            }
+        }
+    }
+
+    fun sendText() {
+        val toSend = text.trim()
+        if (toSend.isEmpty()) return
+        val asContact = speakerState.value
+        text = ""
+        scope.launch {
+            val result = vault.sendGroup(groupId, asContact, Content.Text(toSend))
+            if (result.isFailure) {
+                text = toSend
+                toast("没有发出去，再试一次")
+            }
+        }
+    }
+
+    fun finishTalk(cancel: Boolean) {
+        if (!holding) return
+        holding = false
+        cancelArmed = false
+        val result = if (cancel) {
+            recorder.cancel()
+            null
+        } else {
+            recorder.stop()
+        }
+        if (result == null) {
+            if (!cancel) toast("说话时间太短，这段没有留下")
+            return
+        }
+        val asContact = speakerState.value
+        scope.launch {
+            val sent = vault.sendGroup(groupId, asContact, Content.Voice(result.file, result.durationMs))
+            if (sent.isFailure) toast("这段语音没有发出去")
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            if (holding && recorder.reachedLimit) finishTalk(false)
+            delay(60)
+        }
+    }
+
+    val cancelThreshold = with(density) { 72.dp.toPx() }
+    val listState = rememberLazyListState()
+    val currentSpeaker = speaker?.let { contactMap[it] }
+    val speakerName = currentSpeaker?.name ?: me.name
+    val speakerTint = currentSpeaker?.tint ?: me.tint
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(q.bg),
+    ) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .imePadding(),
+        ) {
+            /* ---------------- 顶栏 ---------------- */
+            Row(
+                Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                QIconButton(QIcons.arrowLeft, onBack, contentDescription = "返回")
+                Row(
+                    Modifier
+                        .weight(1f)
+                        .clip(CircleShape)
+                        .clickable { manage = true }
+                        .padding(end = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Avatar(group?.name ?: "群", group?.tint ?: "qinglan", 36.dp)
+                    Column {
+                        Text(
+                            group?.name ?: "",
+                            style = QType.sub,
+                            color = q.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            "${members.size} 位成员 · 点这里管理",
+                            style = QType.small,
+                            color = q.inkFaint,
+                        )
+                    }
+                }
+                QIconButton(QIcons.more, { manage = true }, contentDescription = "群管理")
+            }
+
+            /* ---------------- 消息 ---------------- */
+            Box(Modifier.weight(1f)) {
+                val reversed = messages.asReversed()
+                LazyColumn(
+                    state = listState,
+                    reverseLayout = true,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    itemsIndexed(reversed, key = { _, m -> m.id }) { index, message ->
+                        val previous = reversed.getOrNull(index + 1)
+                        val newDay = previous == null || !TimeText.sameDay(message.createdAt, previous.createdAt)
+                        val showHeader = !message.fromMe && (newDay || previous?.senderContactId != message.senderContactId)
+                        Column {
+                            if (newDay) DateChip(message.createdAt)
+                            GroupBubble(
+                                message = message,
+                                sender = message.senderContactId?.let { contactMap[it] },
+                                showHeader = showHeader,
+                                store = store,
+                                player = player,
+                                onRetry = {
+                                    scope.launch {
+                                        if (!vault.retryGroupImage(message.id)) toast("还是没有发出去")
+                                    }
+                                },
+                                onOpenImage = { viewer = it },
+                                onPlayError = { toast("这条语音放不出来") },
+                            )
+                        }
+                    }
+                }
+                if (holding) {
+                    RecordingBubble(level = level, elapsedMs = elapsed, cancel = cancelArmed)
+                }
+            }
+
+            /* ---------------- 输入栏 ---------------- */
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                AnimatedVisibility(visible = speaker != null) {
+                    Row(
+                        Modifier
+                            .padding(start = 52.dp, bottom = 6.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(q.soft)
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(q.primary))
+                        Text("正在替 $speakerName 说话", style = QType.small, color = q.onContainer)
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // 发言人：我 或 群内任一成员
+                    Box(
+                        Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .clickable { speakerSheet = true },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (speaker != null) {
+                            Avatar(speakerName, speakerTint, 40.dp)
+                            Box(
+                                Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .size(16.dp)
+                                    .clip(CircleShape)
+                                    .background(q.ink)
+                                    .border(1.5.dp, q.bg, CircleShape),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Box(Modifier.size(6.dp).clip(CircleShape).background(q.primary))
+                            }
+                        } else {
+                            Avatar(me.name, me.tint, 40.dp)
+                        }
+                    }
+
+                    if (voiceMode) {
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(if (cancelArmed) q.errorContainer else if (holding) q.soft else q.surfaceLow)
+                                .border(
+                                    1.dp,
+                                    if (cancelArmed) q.error else q.line,
+                                    RoundedCornerShape(16.dp),
+                                )
+                                .graphicsLayer { scaleX = if (holding) 0.985f else 1f; scaleY = if (holding) 0.985f else 1f }
+                                .pointerInput(groupId) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown()
+                                        cancelArmed = false
+                                        holding = true
+                                        if (!recorder.start()) {
+                                            holding = false
+                                            toast("录音没有开始，请检查麦克风权限")
+                                            return@awaitEachGesture
+                                        }
+                                        var released = false
+                                        while (!released) {
+                                            val event = awaitPointerEvent()
+                                            val change = event.changes.first()
+                                            cancelArmed = down.position.y - change.position.y > cancelThreshold
+                                            released = event.changes.all { !it.pressed }
+                                        }
+                                        finishTalk(cancelArmed)
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                when {
+                                    cancelArmed -> "松开手指，取消这段语音"
+                                    holding -> "松开发送"
+                                    else -> "按住 说话"
+                                },
+                                style = QType.sub,
+                                color = if (cancelArmed) q.error else q.ink,
+                            )
+                        }
+                    } else {
+                        QField(
+                            value = text,
+                            onValueChange = { text = it },
+                            modifier = Modifier.weight(1f),
+                            placeholder = if (speaker != null) "以 $speakerName 的身份说话…" else "说点什么…",
+                            leading = {
+                                QIconButton(
+                                    QIcons.camera,
+                                    { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                                    contentDescription = "发送图片",
+                                    size = 32.dp,
+                                    iconSize = 18.dp,
+                                    tint = q.inkSoft,
+                                )
+                            },
+                            trailing = if (text.isNotEmpty()) {
+                                {
+                                    QIconButton(
+                                        QIcons.close,
+                                        { text = "" },
+                                        contentDescription = "清空输入",
+                                        size = 32.dp,
+                                        iconSize = 16.dp,
+                                        tint = q.inkFaint,
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                        )
+                    }
+
+                    QIconButton(
+                        if (voiceMode) QIcons.message else QIcons.volume,
+                        {
+                            if (voiceMode) {
+                                voiceMode = false
+                            } else if (hasMic()) {
+                                voiceMode = true
+                            } else {
+                                micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        },
+                        contentDescription = if (voiceMode) "切换到键盘" else "切换到语音",
+                        tint = q.inkSoft,
+                    )
+
+                    AnimatedVisibility(
+                        visible = !voiceMode && text.isNotBlank(),
+                        enter = scaleIn(tween(180, easing = com.nocturne.snow.theme.QEase.overshoot)) + fadeIn(),
+                        exit = scaleOut(tween(120)) + fadeOut(),
+                    ) {
+                        Box(
+                            Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(q.primary)
+                                .clickable { sendText() },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(QIcons.send, contentDescription = "发送", tint = q.onPrimary, modifier = Modifier.size(20.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        viewer?.let { file ->
+            ImageViewer(file) { viewer = null }
+        }
+    }
+
+    /* ---------------- 发言人选择 ---------------- */
+    if (speakerSheet) {
+        QSheet(
+            onDismiss = { speakerSheet = false },
+            title = "以谁的身份说话",
+            subtitle = "群聊里的每一句话，都可以替群内任意一位成员说出口。",
+        ) {
+            SpeakerRow(me.name, me.tint, "我", selected = speaker == null) {
+                speakerId = null
+                speakerSheet = false
+            }
+            members.forEach { contact ->
+                SpeakerRow(contact.name, contact.tint, "群成员", selected = speaker == contact.id) {
+                    speakerId = contact.id
+                    speakerSheet = false
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+
+    /* ---------------- 群管理 ---------------- */
+    if (manage) {
+        val g = group
+        if (g != null) {
+            GroupManageSheet(
+                vault = vault,
+                store = store,
+                group = g,
+                members = members,
+                contacts = contacts,
+                onDismiss = { manage = false },
+                onClear = {
+                    manage = false
+                    confirm = "clear"
+                },
+                onDelete = {
+                    manage = false
+                    confirm = "delete"
+                },
+            )
+        }
+    }
+
+    when (confirm) {
+        "clear" -> ConfirmDialog(
+            title = "清空群聊记录？",
+            body = "这个群里的图片与录音会一起删除，群聊本身和成员都保留。",
+            confirmText = "清空",
+            onConfirm = {
+                vault.launch {
+                    val media = store.groupMediaOf(groupId)
+                    store.clearGroupMessages(groupId)
+                    store.deleteMedia(media)
+                }
+            },
+            onDismiss = { confirm = null },
+        )
+        "delete" -> ConfirmDialog(
+            title = "删除群聊「${group?.name ?: ""}」？",
+            body = "群聊、其中的消息、图片与录音都会一并删除，无法恢复。",
+            confirmText = "删除",
+            onConfirm = {
+                vault.launch {
+                    val media = store.groupMediaOf(groupId)
+                    store.deleteGroup(groupId)
+                    store.deleteMedia(media)
+                }
+                onBack()
+            },
+            onDismiss = { confirm = null },
+        )
+    }
+}
+
+@Composable
+private fun SpeakerRow(
+    name: String,
+    tint: String,
+    role: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val q = LocalQ.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Avatar(name, tint, 40.dp)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(name, style = QType.sub, color = q.ink, maxLines = 1)
+            Text(role, style = QType.small, color = q.inkFaint, maxLines = 1)
+        }
+        if (selected) {
+            Icon(QIcons.check, contentDescription = "当前发言人", tint = q.primary, modifier = Modifier.size(20.dp))
+        }
+    }
+}
+
+@Composable
+private fun GroupManageSheet(
+    vault: Vault,
+    store: MemberStore,
+    group: Group,
+    members: List<Contact>,
+    contacts: List<Contact>,
+    onDismiss: () -> Unit,
+    onClear: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val q = LocalQ.current
+    val toast = LocalToast.current
+    var name by remember(group.id) { mutableStateOf(group.name) }
+    val memberIds = remember(members) { members.map { it.id }.toSet() }
+    val candidates = contacts.filter { it.id !in memberIds }
+
+    QSheet(
+        onDismiss = onDismiss,
+        title = "群管理",
+        subtitle = "${group.name} · ${members.size} 位成员",
+    ) {
+        Label("群名")
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            QField(name, { name = it }, Modifier.weight(1f), placeholder = "群名")
+            QButton(
+                "保存",
+                {
+                    val trimmed = name.trim()
+                    if (trimmed.isBlank()) {
+                        toast("群名不能为空")
+                    } else {
+                        vault.launch {
+                            val ok = runCatching { store.updateGroup(group.copy(name = trimmed)) }.isSuccess
+                            withContext(Dispatchers.Main) {
+                                if (ok) toast("群名已改好") else toast("群名没有保存成功")
+                            }
+                        }
+                    }
+                },
+                variant = BtnVariant.Tonal,
+                size = BtnSize.Sm,
+                enabled = name.isNotBlank() && name.trim() != group.name,
+            )
+        }
+        Label("群头像色")
+        SwatchRow(group.tint) { id ->
+            vault.launch { store.updateGroup(group.copy(tint = id)) }
+        }
+        Label("群成员 · ${members.size} 人")
+        if (members.isEmpty()) {
+            Text("群里暂时没有成员。", style = QType.small, color = q.inkFaint)
+        }
+        members.forEach { contact ->
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Avatar(contact.name, contact.tint, 32.dp)
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    contact.name,
+                    style = QType.sub,
+                    color = q.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                QIconButton(
+                    QIcons.close,
+                    { vault.launch { store.removeGroupMember(group.id, contact.id) } },
+                    contentDescription = "把${contact.name}移出群聊",
+                    size = 36.dp,
+                    iconSize = 16.dp,
+                    tint = q.error,
+                )
+            }
+        }
+        if (candidates.isNotEmpty()) {
+            Label("添加成员")
+            candidates.forEach { contact ->
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Avatar(contact.name, contact.tint, 32.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        contact.name,
+                        style = QType.sub,
+                        color = q.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    QIconButton(
+                        QIcons.plus,
+                        { vault.launch { store.addGroupMembers(group.id, listOf(contact.id)) } },
+                        contentDescription = "把${contact.name}拉进群聊",
+                        size = 36.dp,
+                        iconSize = 16.dp,
+                        tint = q.primary,
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(20.dp))
+        QButton("清空聊天记录", onClear, variant = BtnVariant.Tonal, modifier = Modifier.fillMaxWidth())
+        Spacer(Modifier.height(8.dp))
+        QButton("删除群聊", onDelete, variant = BtnVariant.Outlined, modifier = Modifier.fillMaxWidth())
+        Spacer(Modifier.height(16.dp))
+    }
+}
+
+/* ----------------------------------------------------------------------------
+ * 群聊气泡
+ * ------------------------------------------------------------------------- */
+
+@Composable
+private fun GroupBubble(
+    message: GroupMessage,
+    sender: Contact?,
+    showHeader: Boolean,
+    store: MemberStore,
+    player: VoicePlayer,
+    onRetry: () -> Unit,
+    onOpenImage: (File) -> Unit,
+    onPlayError: () -> Unit,
+) {
+    val q = LocalQ.current
+    val fromMe = message.fromMe
+    val name = sender?.name ?: "已离开的成员"
+    val tint = sender?.tint ?: "songyan"
+    val bubbleColor = if (fromMe) q.primary else q.surfaceLow
+    val textColor = if (fromMe) q.onPrimary else q.ink
+    val shape = RoundedCornerShape(
+        topStart = if (fromMe) 18.dp else 4.dp,
+        topEnd = if (fromMe) 4.dp else 18.dp,
+        bottomStart = 18.dp,
+        bottomEnd = 18.dp,
+    )
+
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        horizontalArrangement = if (fromMe) Arrangement.End else Arrangement.Start,
+        verticalAlignment = Alignment.Bottom,
+    ) {
+        if (!fromMe) {
+            if (showHeader) {
+                Avatar(name, tint, 32.dp)
+            } else {
+                Spacer(Modifier.width(32.dp))
+            }
+            Spacer(Modifier.width(8.dp))
+        }
+        Column(horizontalAlignment = if (fromMe) Alignment.End else Alignment.Start) {
+            if (!fromMe && showHeader) {
+                Text(
+                    name,
+                    style = QType.label,
+                    color = q.inkSoft,
+                    modifier = Modifier.padding(start = 4.dp, bottom = 3.dp),
+                )
+            }
+            Column(
+                Modifier
+                    .widthIn(max = 272.dp)
+                    .clip(shape)
+                    .background(bubbleColor)
+                    .then(if (!fromMe) Modifier.border(1.dp, q.lineSoft, shape) else Modifier),
+            ) {
+                when (message.kind) {
+                    Message.KIND_IMAGE -> GroupImageBody(message, store, fromMe, onRetry, onOpenImage)
+                    Message.KIND_VOICE -> GroupVoiceBody(message, store, player, onPlayError)
+                    else -> Text(
+                        message.text,
+                        style = QType.body,
+                        color = textColor,
+                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
+                    )
+                }
+            }
+            Row(
+                Modifier.padding(top = 2.dp, start = 4.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(TimeText.clock(message.createdAt), style = QType.monoSmall, color = q.inkFaint)
+                if (fromMe) {
+                    when (message.status) {
+                        Message.STATUS_SENDING -> CircularProgressIndicator(
+                            modifier = Modifier.size(12.dp),
+                            color = q.primary,
+                            strokeWidth = 1.5.dp,
+                        )
+                        Message.STATUS_FAILED -> Text("没发出去", style = QType.monoSmall, color = q.error)
+                        else -> Icon(QIcons.check, contentDescription = "已发出", tint = q.inkFaint, modifier = Modifier.size(12.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GroupImageBody(
+    message: GroupMessage,
+    store: MemberStore,
+    fromMe: Boolean,
+    onRetry: () -> Unit,
+    onOpenImage: (File) -> Unit,
+) {
+    val q = LocalQ.current
+    val file = message.media?.let { store.mediaFile(it) }
+    val bitmap by rememberBitmap(file)
+    val bmp = bitmap
+    if (bmp != null) {
+        val ratio = bmp.height.toFloat() / bmp.width
+        val height = (236f * ratio).coerceIn(96f, 320f)
+        val width = if (236f * ratio > 320f) 320f / ratio else 236f
+        Image(
+            bitmap = bmp.asImageBitmap(),
+            contentDescription = "图片消息",
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .size(width.dp, height.dp)
+                .clickable { file?.let(onOpenImage) },
+        )
+    } else {
+        Box(
+            Modifier.size(200.dp, 140.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            when (message.status) {
+                Message.STATUS_FAILED -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("这张图片没有发出去", style = QType.small, color = if (fromMe) q.onPrimary else q.inkSoft)
+                    Text(
+                        "重发",
+                        style = QType.label,
+                        color = if (fromMe) q.onPrimary else q.primary,
+                        modifier = Modifier
+                            .padding(top = 8.dp)
+                            .clip(CircleShape)
+                            .border(1.dp, if (fromMe) q.onPrimary else q.primary, CircleShape)
+                            .clickable(onClick = onRetry)
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                    )
+                }
+                else -> CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    color = if (fromMe) q.onPrimary else q.primary,
+                    strokeWidth = 2.dp,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GroupVoiceBody(
+    message: GroupMessage,
+    store: MemberStore,
+    player: VoicePlayer,
+    onPlayError: () -> Unit,
+) {
+    val q = LocalQ.current
+    val fromMe = message.fromMe
+    val playingId by player.playingId.collectAsStateWithLifecycle()
+    val progress by player.progress.collectAsStateWithLifecycle()
+    val playing = playingId == message.id
+    val seconds = VoicePlayer.seconds(message.durationMs)
+    val file = message.media?.let { store.mediaFile(it) }
+    Row(
+        Modifier
+            .clickable {
+                if (file == null || !file.exists()) {
+                    onPlayError()
+                } else {
+                    try {
+                        player.toggle(message.id, file)
+                    } catch (e: IllegalStateException) {
+                        onPlayError()
+                    }
+                }
+            }
+            .heightIn(min = 44.dp)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        val accent = if (fromMe) q.onPrimary else q.primary
+        val dim = if (fromMe) q.onPrimary.copy(alpha = 0.45f) else q.inkFaint
+        Icon(
+            if (playing) QIcons.volume else QIcons.play,
+            contentDescription = if (playing) "停止播放" else "播放语音",
+            tint = accent,
+            modifier = Modifier.size(20.dp),
+        )
+        VoiceBars(
+            count = seconds.coerceIn(3, 16),
+            seed = message.id,
+            played = if (playing) progress else null,
+            color = accent,
+            dim = dim,
+        )
+        Text(
+            "${seconds}″",
+            style = QType.mono.copy(fontSize = 12.sp, fontFeatureSettings = "tnum"),
+            color = if (fromMe) q.onPrimary.copy(alpha = 0.8f) else q.inkSoft,
+        )
+    }
+}

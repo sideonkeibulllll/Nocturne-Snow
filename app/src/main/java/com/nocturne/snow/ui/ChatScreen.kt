@@ -519,7 +519,7 @@ fun ChatScreen(
  * ------------------------------------------------------------------------- */
 
 @Composable
-private fun DateChip(timestamp: Long) {
+internal fun DateChip(timestamp: Long) {
     val q = LocalQ.current
     Box(
         Modifier
@@ -705,7 +705,7 @@ private fun VoiceBody(message: Message, store: MemberStore, player: VoicePlayer,
 }
 
 @Composable
-private fun VoiceBars(count: Int, seed: Long, played: Float?, color: Color, dim: Color) {
+internal fun VoiceBars(count: Int, seed: Long, played: Float?, color: Color, dim: Color) {
     Canvas(Modifier.size(width = (count * 5).dp, height = 18.dp)) {
         val barWidth = 2.dp.toPx()
         val gap = 3.dp.toPx()
@@ -726,7 +726,7 @@ private fun VoiceBars(count: Int, seed: Long, played: Float?, color: Color, dim:
 }
 
 @Composable
-private fun RecordingBubble(level: Float, elapsedMs: Int, cancel: Boolean) {
+internal fun RecordingBubble(level: Float, elapsedMs: Int, cancel: Boolean) {
     val q = LocalQ.current
     Column(
         Modifier
@@ -761,7 +761,7 @@ private fun RecordingBubble(level: Float, elapsedMs: Int, cancel: Boolean) {
 }
 
 @Composable
-private fun ImageViewer(file: File, onClose: () -> Unit) {
+internal fun ImageViewer(file: File, onClose: () -> Unit) {
     val bitmap by rememberBitmap(file)
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Box(

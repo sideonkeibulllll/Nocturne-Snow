@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nocturne.snow.data.Contact
 import com.nocturne.snow.data.ConversationRow
+import com.nocturne.snow.data.GroupRow
 import com.nocturne.snow.data.Member
 import com.nocturne.snow.data.MemberStore
 import com.nocturne.snow.data.Vault
@@ -64,13 +65,20 @@ fun ConversationsTab(
     store: MemberStore,
     onOpenPanel: () -> Unit,
     onOpenChat: (Long) -> Unit,
+    onOpenGroup: (Long) -> Unit,
     onGoContacts: () -> Unit,
     onNewMember: () -> Unit,
+    onNewGroup: () -> Unit,
 ) {
     val q = LocalQ.current
     val rows by store.observeConversations().collectAsStateWithLifecycle(initialValue = emptyList())
-    var actionsFor by remember { mutableStateOf<ConversationRow?>(null) }
-    var confirmDelete by remember { mutableStateOf<ConversationRow?>(null) }
+    val groups by store.observeGroups().collectAsStateWithLifecycle(initialValue = emptyList())
+    val entries = remember(rows, groups) {
+        (rows.map { ChatEntry.Private(it) } + groups.map { ChatEntry.GroupChat(it) })
+            .sortedWith(compareByDescending<ChatEntry> { it.pinned }.thenByDescending { it.lastAt })
+    }
+    var actionsFor by remember { mutableStateOf<ChatEntry?>(null) }
+    var confirmDelete by remember { mutableStateOf<ChatEntry?>(null) }
 
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
         Row(
@@ -93,6 +101,8 @@ fun ConversationsTab(
                 Icon(QIcons.chevronDown, contentDescription = "打开身份面板", tint = q.inkFaint, modifier = Modifier.size(16.dp))
             }
             Spacer(Modifier.weight(1f))
+            QIconButton(QIcons.group, onNewGroup, contentDescription = "新建群聊", filled = true, size = 40.dp, iconSize = 18.dp)
+            Spacer(Modifier.width(6.dp))
             QButton("新成员", onNewMember, variant = BtnVariant.Tonal, size = BtnSize.Sm, icon = QIcons.plus)
         }
         Text(
@@ -102,7 +112,7 @@ fun ConversationsTab(
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
         )
 
-        if (rows.isEmpty()) {
+        if (entries.isEmpty()) {
             EmptyState(
                 modifier = Modifier.weight(1f),
                 icon = QIcons.message,
@@ -116,11 +126,16 @@ fun ConversationsTab(
                 Modifier.weight(1f),
                 contentPadding = PaddingValues(bottom = 24.dp),
             ) {
-                items(rows, key = { it.conversation.id }) { row ->
+                items(entries, key = { it.key }) { entry ->
                     ConversationItem(
-                        row = row,
-                        onClick = { onOpenChat(row.conversation.id) },
-                        onLongPress = { actionsFor = row },
+                        entry = entry,
+                        onClick = {
+                            when (entry) {
+                                is ChatEntry.Private -> onOpenChat(entry.row.conversation.id)
+                                is ChatEntry.GroupChat -> onOpenGroup(entry.row.group.id)
+                            }
+                        },
+                        onLongPress = { actionsFor = entry },
                     )
                     Box(
                         Modifier
@@ -135,12 +150,14 @@ fun ConversationsTab(
     }
 
     actionsFor?.let { target ->
-        val conv = target.conversation
-        QSheet(onDismiss = { actionsFor = null }, title = target.cName, subtitle = conv.lastText.ifBlank { "还没有消息" }) {
+        QSheet(onDismiss = { actionsFor = null }, title = target.name, subtitle = target.preview.ifBlank { "还没有消息" }) {
             QButton(
-                text = if (conv.pinned) "取消置顶" else "置顶这段对话",
+                text = if (target.pinned) "取消置顶" else "置顶这段对话",
                 onClick = {
-                    vault.launch { store.setPinned(conv.id, !conv.pinned) }
+                    when (target) {
+                        is ChatEntry.Private -> vault.launch { store.setPinned(target.row.conversation.id, !target.pinned) }
+                        is ChatEntry.GroupChat -> vault.launch { store.setGroupPinned(target.row.group.id, !target.pinned) }
+                    }
                     actionsFor = null
                 },
                 variant = BtnVariant.Tonal,
@@ -148,7 +165,7 @@ fun ConversationsTab(
             )
             Spacer(Modifier.height(8.dp))
             QButton(
-                text = "删除这段对话",
+                text = if (target is ChatEntry.GroupChat) "删除这个群聊" else "删除这段对话",
                 onClick = {
                     actionsFor = null
                     confirmDelete = target
@@ -160,28 +177,78 @@ fun ConversationsTab(
     }
 
     confirmDelete?.let { target ->
-        val id = target.conversation.id
-        ConfirmDialog(
-            title = "删除这段对话？",
-            body = "只会从${member.name}的世界里消失，对方那边的记录不受影响。图片与录音会一起删除，无法恢复。",
-            confirmText = "删除",
-            onConfirm = {
-                vault.launch {
-                    val media = store.mediaOf(id)
-                    store.deleteConversation(id)
-                    store.deleteMedia(media)
-                }
-            },
-            onDismiss = { confirmDelete = null },
-        )
+        when (target) {
+            is ChatEntry.Private -> {
+                val id = target.row.conversation.id
+                ConfirmDialog(
+                    title = "删除这段对话？",
+                    body = "只会从${member.name}的世界里消失，对方那边的记录不受影响。图片与录音会一起删除，无法恢复。",
+                    confirmText = "删除",
+                    onConfirm = {
+                        vault.launch {
+                            val media = store.mediaOf(id)
+                            store.deleteConversation(id)
+                            store.deleteMedia(media)
+                        }
+                    },
+                    onDismiss = { confirmDelete = null },
+                )
+            }
+            is ChatEntry.GroupChat -> {
+                val id = target.row.group.id
+                ConfirmDialog(
+                    title = "删除群聊「${target.name}」？",
+                    body = "群聊、其中的消息、图片与录音都会一并删除，无法恢复。",
+                    confirmText = "删除",
+                    onConfirm = {
+                        vault.launch {
+                            val media = store.groupMediaOf(id)
+                            store.deleteGroup(id)
+                            store.deleteMedia(media)
+                        }
+                    },
+                    onDismiss = { confirmDelete = null },
+                )
+            }
+        }
+    }
+}
+
+/** 会话列表里的一行：私聊或群聊，按最近活动时间混排。 */
+private sealed interface ChatEntry {
+    val key: String
+    val pinned: Boolean
+    val lastAt: Long
+    val name: String
+    val tint: String
+    val preview: String
+    val unread: Int
+
+    data class Private(val row: ConversationRow) : ChatEntry {
+        override val key: String get() = "p:${row.conversation.id}"
+        override val pinned: Boolean get() = row.conversation.pinned
+        override val lastAt: Long get() = row.conversation.lastAt
+        override val name: String get() = row.cName
+        override val tint: String get() = row.cTint
+        override val preview: String get() = row.conversation.lastText
+        override val unread: Int get() = row.conversation.unread
+    }
+
+    data class GroupChat(val row: GroupRow) : ChatEntry {
+        override val key: String get() = "g:${row.group.id}"
+        override val pinned: Boolean get() = row.group.pinned
+        override val lastAt: Long get() = row.group.lastAt
+        override val name: String get() = row.group.name
+        override val tint: String get() = row.group.tint
+        override val preview: String get() = row.group.lastText
+        override val unread: Int get() = row.group.unread
     }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ConversationItem(row: ConversationRow, onClick: () -> Unit, onLongPress: () -> Unit) {
+private fun ConversationItem(entry: ChatEntry, onClick: () -> Unit, onLongPress: () -> Unit) {
     val q = LocalQ.current
-    val conv = row.conversation
     val now = remember { System.currentTimeMillis() }
     Row(
         Modifier
@@ -192,8 +259,8 @@ private fun ConversationItem(row: ConversationRow, onClick: () -> Unit, onLongPr
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box {
-            Avatar(row.cName, row.cTint, 44.dp)
-            if (conv.pinned) {
+            Avatar(entry.name, entry.tint, 44.dp)
+            if (entry.pinned) {
                 Box(
                     Modifier
                         .align(Alignment.TopEnd)
@@ -208,7 +275,7 @@ private fun ConversationItem(row: ConversationRow, onClick: () -> Unit, onLongPr
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    row.cName,
+                    entry.name,
                     style = QType.sub,
                     color = q.ink,
                     maxLines = 1,
@@ -216,7 +283,7 @@ private fun ConversationItem(row: ConversationRow, onClick: () -> Unit, onLongPr
                     modifier = Modifier.weight(1f),
                 )
                 Text(
-                    TimeText.listLabel(conv.lastAt, now),
+                    TimeText.listLabel(entry.lastAt, now),
                     style = QType.monoSmall,
                     color = q.inkFaint,
                     modifier = Modifier.padding(start = 8.dp),
@@ -224,15 +291,15 @@ private fun ConversationItem(row: ConversationRow, onClick: () -> Unit, onLongPr
             }
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
                 Text(
-                    conv.lastText,
+                    entry.preview,
                     style = QType.small,
                     color = q.inkFaint,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                if (conv.unread > 0) {
-                    UnreadBadge(conv.unread)
+                if (entry.unread > 0) {
+                    UnreadBadge(entry.unread)
                 }
             }
         }

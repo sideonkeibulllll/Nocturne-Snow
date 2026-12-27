@@ -253,6 +253,7 @@ fun ToastHost(content: @Composable () -> Unit) {
         ) {
             Row(
                 Modifier
+                    .imePadding()
                     .navigationBarsPadding()
                     .padding(bottom = 88.dp)
                     .clip(CircleShape)
