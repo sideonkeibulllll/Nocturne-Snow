@@ -3,6 +3,7 @@ package com.nocturne.snow.data
 import androidx.room.withTransaction
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -23,6 +24,7 @@ class MemberStore(
     private val conversations = db.conversationDao()
     private val messages = db.messageDao()
     private val groups = db.groupDao()
+    private val polls = db.pollDao()
 
     fun observeContacts(): Flow<List<Contact>> = contacts.observeAll()
     fun observeConversations(): Flow<List<ConversationRow>> = conversations.observeAll()
@@ -328,6 +330,149 @@ class MemberStore(
     }
 
     fun mediaFile(name: String): File = File(mediaDir, name)
+
+    /* ------------------------------------------------------------------ 事项投票 */
+
+    /** 观察某会话的全部投票（含选项、SQL 统计的真实票数与投票人），按创建时间倒序。 */
+    fun observePolls(conversationId: Long): Flow<List<PollView>> =
+        polls.observePollRows(conversationId).map { rows -> toPollViews(rows) }
+
+    private fun toPollViews(rows: List<PollRow>): List<PollView> {
+        val views = mutableListOf<PollView>()
+        var currentPoll: Poll? = null
+        val options = mutableListOf<PollOptionView>()
+        val voters = mutableListOf<MutableList<PollVote>>()
+
+        fun flush() {
+            currentPoll?.let { poll ->
+                views += PollView(poll, options.mapIndexed { index, option -> option.copy(voters = voters[index].toList()) })
+            }
+            options.clear()
+            voters.clear()
+        }
+
+        rows.forEach { row ->
+            if (currentPoll?.id != row.pollId) {
+                flush()
+                currentPoll = Poll(
+                    id = row.pollId,
+                    conversationId = row.conversationId,
+                    title = row.title,
+                    multi = row.multi,
+                    closed = row.closed,
+                    decidedOptionId = row.decidedOptionId,
+                    createdAt = row.createdAt,
+                )
+            }
+            val optionId = row.optionId ?: return@forEach
+            if (options.lastOrNull()?.option?.id != optionId) {
+                options += PollOptionView(
+                    option = PollOption(optionId, row.pollId, row.optionText.orEmpty(), row.sortOrder ?: 0),
+                    count = row.voteCount,
+                    voters = emptyList(),
+                )
+                voters.add(mutableListOf())
+            }
+            val voteId = row.voteId ?: return@forEach
+            voters.last() += PollVote(
+                id = voteId,
+                pollId = row.pollId,
+                optionId = optionId,
+                voterContactId = row.voterContactId,
+                createdAt = row.voteCreatedAt ?: 0L,
+            )
+        }
+        flush()
+        return views
+    }
+
+    /**
+     * 发起投票：标题必填、选项至少 2 个且每项非空。
+     * @return 新投票 id；校验不通过或写入失败时返回 null。
+     */
+    suspend fun createPoll(conversationId: Long, title: String, options: List<String>, multi: Boolean): Long? {
+        val cleanTitle = title.trim()
+        val cleanOptions = options.map { it.trim() }
+        if (cleanTitle.isEmpty() || cleanOptions.size < 2 || cleanOptions.any { it.isEmpty() }) return null
+        var id = 0L
+        db.withTransaction {
+            if (conversations.byId(conversationId) == null) return@withTransaction
+            id = polls.insertPoll(
+                Poll(
+                    conversationId = conversationId,
+                    title = cleanTitle,
+                    multi = multi,
+                    createdAt = System.currentTimeMillis(),
+                ),
+            )
+            polls.insertOptions(cleanOptions.mapIndexed { index, text -> PollOption(pollId = id, text = text, sortOrder = index) })
+        }
+        return if (id > 0L) id else null
+    }
+
+    /**
+     * 切换某身份对某选项的票。
+     *  - 多选：该身份对该选项勾选 / 取消；
+     *  - 单选：该身份原票取消并改投新选项，再点已投的选项 = 撤票。
+     * 已定案的投票不可再投；同一身份对同一选项不会重复插入（代码判断 + 唯一索引双保险）。
+     * @return true 表示投票状态已更新；false 表示投票已定案/不存在或选项不属于该投票。
+     */
+    suspend fun togglePollVote(pollId: Long, optionId: Long, voterContactId: Long?): Boolean {
+        var ok = false
+        db.withTransaction {
+            val poll = polls.byId(pollId) ?: return@withTransaction
+            if (poll.closed) return@withTransaction
+            val option = polls.optionById(optionId) ?: return@withTransaction
+            if (option.pollId != pollId) return@withTransaction
+            val existing = polls.hasVote(pollId, optionId, voterContactId)
+            if (existing) {
+                polls.deleteVote(pollId, optionId, voterContactId)
+            } else {
+                if (!poll.multi) polls.deleteVoterVotes(pollId, voterContactId)
+                if (!polls.hasVote(pollId, optionId, voterContactId)) {
+                    polls.insertVote(
+                        PollVote(
+                            pollId = pollId,
+                            optionId = optionId,
+                            voterContactId = voterContactId,
+                            createdAt = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+            }
+            ok = true
+        }
+        return ok
+    }
+
+    /** 定案：写入 closed = true、decidedOptionId；选项必须属于这项投票。 */
+    suspend fun decidePoll(pollId: Long, optionId: Long): Boolean {
+        var ok = false
+        db.withTransaction {
+            val poll = polls.byId(pollId) ?: return@withTransaction
+            val option = polls.optionById(optionId) ?: return@withTransaction
+            if (option.pollId != pollId) return@withTransaction
+            polls.updatePoll(poll.copy(closed = true, decidedOptionId = optionId))
+            ok = true
+        }
+        return ok
+    }
+
+    /** 重新打开：closed = false、decidedOptionId = null，可以继续投票。 */
+    suspend fun reopenPoll(pollId: Long): Boolean {
+        var ok = false
+        db.withTransaction {
+            val poll = polls.byId(pollId) ?: return@withTransaction
+            polls.updatePoll(poll.copy(closed = false, decidedOptionId = null))
+            ok = true
+        }
+        return ok
+    }
+
+    /** 删除投票：选项与票靠外键级联一起删除。 */
+    suspend fun deletePoll(pollId: Long) {
+        db.withTransaction { polls.deletePoll(pollId) }
+    }
 
     /* ------------------------------------------------------------------ 群聊 */
 

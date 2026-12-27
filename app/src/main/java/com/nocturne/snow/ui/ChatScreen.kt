@@ -121,6 +121,9 @@ fun ChatScreen(
 
     val row by store.observeConversation(conversationId).collectAsStateWithLifecycle(initialValue = null)
     val messages by store.observeMessages(conversationId).collectAsStateWithLifecycle(initialValue = emptyList())
+    // 事项投票：只观察这位成员自己的库，未定案数量直接来自真实投票数据
+    val polls by store.observePolls(conversationId).collectAsStateWithLifecycle(initialValue = emptyList())
+    val openPollCount = polls.count { !it.poll.closed }
 
     var text by rememberSaveable { mutableStateOf("") }
     var speakAsOther by rememberSaveable { mutableStateOf(false) }
@@ -130,6 +133,7 @@ fun ChatScreen(
     var viewer by remember { mutableStateOf<File?>(null) }
     var menu by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf<String?>(null) }
+    var pollsOpen by remember(conversationId) { mutableStateOf(false) }
 
     val player = remember { VoicePlayer(context, scope) }
     val recorder = remember { VoiceRecorder(context, scope) }
@@ -277,6 +281,29 @@ fun ChatScreen(
                     }
                 }
                 if (!readOnly) {
+                    // 事项投票入口：有未定案投票时在图标右上角显示真实数量
+                    Box {
+                        QIconButton(QIcons.poll, { pollsOpen = true }, contentDescription = "事项投票")
+                        if (openPollCount > 0) {
+                            Box(
+                                Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(top = 4.dp, end = 2.dp)
+                                    .heightIn(min = 16.dp)
+                                    .widthIn(min = 16.dp)
+                                    .clip(CircleShape)
+                                    .background(q.primary)
+                                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    if (openPollCount > 99) "99+" else openPollCount.toString(),
+                                    style = QType.monoSmall.copy(fontSize = 9.sp),
+                                    color = q.onPrimary,
+                                )
+                            }
+                        }
+                    }
                     Box {
                         QIconButton(QIcons.more, { menu = true }, contentDescription = "更多操作")
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
@@ -505,6 +532,20 @@ fun ChatScreen(
 
         viewer?.let { file ->
             ImageViewer(file) { viewer = null }
+        }
+
+        // 事项投票面板（只读档案页不提供）
+        if (pollsOpen && !readOnly) {
+            PollsPanel(
+                me = me,
+                store = store,
+                conversationId = conversationId,
+                peerId = row?.conversation?.contactId,
+                peerName = row?.cName ?: "",
+                peerTint = row?.cTint ?: "songyan",
+                peerIsMember = row?.cMemberId != null,
+                onDismiss = { pollsOpen = false },
+            )
         }
     }
 

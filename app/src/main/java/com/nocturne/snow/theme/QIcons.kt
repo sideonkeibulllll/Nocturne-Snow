@@ -185,6 +185,15 @@ object QIcons {
             "M16.5,14.4 C18.8,14.8 20.5,16.5 20.5,19.5",
         )
     }
+    /** 事项投票：带勾选标记的清单。 */
+    val poll: ImageVector by lazy {
+        qIcon(
+            "poll",
+            "M4.5,7.5 L6,9 L8.5,6.3", "M11.5,7.8 H19.5",
+            "M4.5,12.5 L6,14 L8.5,11.3", "M11.5,12.8 H19.5",
+            "M4.5,17.5 L6,19 L8.5,16.3", "M11.5,17.8 H16.5",
+        )
+    }
     val info: ImageVector by lazy {
         qIcon(
             "info",

@@ -236,6 +236,121 @@ data class ArchivedGroupRow(
     val archivedAt: Long,
 )
 
+/* ----------------------------------------------------------------------------
+ * 事项投票：只属于当前成员自己的世界，不写消息、不镜像、不跨成员共享；
+ * 删会话时级联清掉投票、选项与票
+ * ------------------------------------------------------------------------- */
+
+@Entity(
+    tableName = "polls",
+    foreignKeys = [
+        ForeignKey(
+            entity = Conversation::class,
+            parentColumns = ["id"],
+            childColumns = ["conversationId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [Index("conversationId")],
+)
+data class Poll(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val conversationId: Long,
+    val title: String,
+    /** 是否多选。 */
+    val multi: Boolean = false,
+    /** 是否已定案（定案后不可再投）。 */
+    val closed: Boolean = false,
+    /** 定案的选项 id；未定案时为 null。 */
+    val decidedOptionId: Long? = null,
+    val createdAt: Long = 0L,
+)
+
+@Entity(
+    tableName = "poll_options",
+    foreignKeys = [
+        ForeignKey(
+            entity = Poll::class,
+            parentColumns = ["id"],
+            childColumns = ["pollId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [Index("pollId")],
+)
+data class PollOption(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val pollId: Long,
+    val text: String,
+    val sortOrder: Int = 0,
+)
+
+@Entity(
+    tableName = "poll_votes",
+    foreignKeys = [
+        ForeignKey(
+            entity = Poll::class,
+            parentColumns = ["id"],
+            childColumns = ["pollId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+        ForeignKey(
+            entity = PollOption::class,
+            parentColumns = ["id"],
+            childColumns = ["optionId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [
+        Index("pollId"),
+        Index("optionId"),
+        Index(value = ["pollId", "optionId", "voterContactId"], unique = true),
+    ],
+)
+data class PollVote(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val pollId: Long,
+    val optionId: Long,
+    /** null 表示是「我」投的；否则是会话对端联系人的 id。 */
+    val voterContactId: Long? = null,
+    val createdAt: Long = 0L,
+)
+
+/** 一位成员视角下的一件事项投票：投票本身 + 按顺序排列的选项（含 SQL 统计的票数与投票人）。 */
+data class PollView(
+    val poll: Poll,
+    val options: List<PollOptionView>,
+) {
+    val totalVotes: Int get() = options.sumOf { it.count }
+}
+
+data class PollOptionView(
+    val option: PollOption,
+    val count: Int,
+    val voters: List<PollVote>,
+)
+
+/**
+ * 某会话里所有投票的扁平查询行：每一行是一个（投票, 选项, 票）组合，
+ * 票数由 SQL 子查询 COUNT(*) 真实统计；LEFT JOIN 保证 0 票的选项也会出现。
+ */
+data class PollRow(
+    val pollId: Long,
+    val conversationId: Long,
+    val title: String,
+    val multi: Boolean,
+    val closed: Boolean,
+    val decidedOptionId: Long?,
+    val createdAt: Long,
+    val optionId: Long?,
+    val optionText: String?,
+    val sortOrder: Int?,
+    val voteCount: Int,
+    val voteId: Long?,
+    val voterContactId: Long?,
+    val voteCreatedAt: Long?,
+)
+
 /** 自己资料页的真实统计：当前成员世界里的非空会话数、消息总数、联系人数量。 */
 data class MemberStats(
     val conversations: Int = 0,
@@ -460,13 +575,72 @@ interface GroupDao {
     suspend fun mediaOf(groupId: Long): List<String>
 }
 
+@Dao
+interface PollDao {
+    /**
+     * 观察某会话的全部投票：一条 SQL 同时带出投票、选项、SQL 统计的票数与每张票的投票人，
+     * 结果按投票创建时间倒序、选项顺序、投票时间排序。
+     */
+    @Query(
+        "SELECT p.id AS pollId, p.conversationId AS conversationId, p.title AS title, " +
+            "p.multi AS multi, p.closed AS closed, p.decidedOptionId AS decidedOptionId, p.createdAt AS createdAt, " +
+            "o.id AS optionId, o.text AS optionText, o.sortOrder AS sortOrder, " +
+            "(SELECT COUNT(*) FROM poll_votes c WHERE c.pollId = p.id AND c.optionId = o.id) AS voteCount, " +
+            "v.id AS voteId, v.voterContactId AS voterContactId, v.createdAt AS voteCreatedAt " +
+            "FROM polls p " +
+            "LEFT JOIN poll_options o ON o.pollId = p.id " +
+            "LEFT JOIN poll_votes v ON v.optionId = o.id " +
+            "WHERE p.conversationId = :conversationId " +
+            "ORDER BY p.createdAt DESC, p.id DESC, o.sortOrder, o.id, v.createdAt, v.id",
+    )
+    fun observePollRows(conversationId: Long): Flow<List<PollRow>>
+
+    @Query("SELECT * FROM polls WHERE id = :id")
+    suspend fun byId(id: Long): Poll?
+
+    @Query("SELECT * FROM poll_options WHERE id = :id")
+    suspend fun optionById(id: Long): PollOption?
+
+    @Insert
+    suspend fun insertPoll(poll: Poll): Long
+
+    @Insert
+    suspend fun insertOptions(options: List<PollOption>)
+
+    @Update
+    suspend fun updatePoll(poll: Poll)
+
+    @Query("DELETE FROM polls WHERE id = :id")
+    suspend fun deletePoll(id: Long)
+
+    /** 同一身份对同一选项是否已有票（NULL 安全比较）。 */
+    @Query(
+        "SELECT EXISTS(SELECT 1 FROM poll_votes WHERE pollId = :pollId AND optionId = :optionId " +
+            "AND voterContactId IS :voterContactId)",
+    )
+    suspend fun hasVote(pollId: Long, optionId: Long, voterContactId: Long?): Boolean
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertVote(vote: PollVote): Long
+
+    @Query(
+        "DELETE FROM poll_votes WHERE pollId = :pollId AND optionId = :optionId " +
+            "AND voterContactId IS :voterContactId",
+    )
+    suspend fun deleteVote(pollId: Long, optionId: Long, voterContactId: Long?)
+
+    @Query("DELETE FROM poll_votes WHERE pollId = :pollId AND voterContactId IS :voterContactId")
+    suspend fun deleteVoterVotes(pollId: Long, voterContactId: Long?)
+}
+
 @Database(
     entities = [
         Contact::class, Conversation::class, Message::class,
         Group::class, GroupMember::class, GroupMessage::class,
         ArchivedConversation::class, ArchivedGroup::class,
+        Poll::class, PollOption::class, PollVote::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 abstract class MemberDatabase : RoomDatabase() {
@@ -474,6 +648,7 @@ abstract class MemberDatabase : RoomDatabase() {
     abstract fun conversationDao(): ConversationDao
     abstract fun messageDao(): MessageDao
     abstract fun groupDao(): GroupDao
+    abstract fun pollDao(): PollDao
 
     companion object {
         /** 版本 1 → 2：新增群聊三张表，只建表不动旧数据。 */
@@ -525,7 +700,43 @@ abstract class MemberDatabase : RoomDatabase() {
             }
         }
 
-        val MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
+        /** 版本 3 → 4：新增事项投票三张表，只建表不动旧数据；删会话时级联清掉投票。 */
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `polls` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`conversationId` INTEGER NOT NULL, `title` TEXT NOT NULL, " +
+                        "`multi` INTEGER NOT NULL, `closed` INTEGER NOT NULL, " +
+                        "`decidedOptionId` INTEGER, `createdAt` INTEGER NOT NULL, " +
+                        "FOREIGN KEY(`conversationId`) REFERENCES `conversations`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_polls_conversationId` ON `polls` (`conversationId`)")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `poll_options` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`pollId` INTEGER NOT NULL, `text` TEXT NOT NULL, `sortOrder` INTEGER NOT NULL, " +
+                        "FOREIGN KEY(`pollId`) REFERENCES `polls`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_poll_options_pollId` ON `poll_options` (`pollId`)")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `poll_votes` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`pollId` INTEGER NOT NULL, `optionId` INTEGER NOT NULL, " +
+                        "`voterContactId` INTEGER, `createdAt` INTEGER NOT NULL, " +
+                        "FOREIGN KEY(`pollId`) REFERENCES `polls`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE, " +
+                        "FOREIGN KEY(`optionId`) REFERENCES `poll_options`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_poll_votes_pollId` ON `poll_votes` (`pollId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_poll_votes_optionId` ON `poll_votes` (`optionId`)")
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_poll_votes_pollId_optionId_voterContactId` " +
+                        "ON `poll_votes` (`pollId`, `optionId`, `voterContactId`)",
+                )
+            }
+        }
+
+        val MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
     }
 }
 
