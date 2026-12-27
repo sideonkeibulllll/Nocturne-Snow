@@ -1,0 +1,570 @@
+package com.nocturne.snow.ui
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nocturne.snow.data.Contact
+import com.nocturne.snow.data.ConversationRow
+import com.nocturne.snow.data.Member
+import com.nocturne.snow.data.MemberStore
+import com.nocturne.snow.data.Vault
+import com.nocturne.snow.theme.ACCENTS
+import com.nocturne.snow.theme.LocalQ
+import com.nocturne.snow.theme.QIcons
+import com.nocturne.snow.theme.QType
+import kotlinx.coroutines.launch
+
+/* ----------------------------------------------------------------------------
+ * 会话
+ * ------------------------------------------------------------------------- */
+
+@Composable
+fun ConversationsTab(
+    vault: Vault,
+    member: Member,
+    store: MemberStore,
+    onOpenPanel: () -> Unit,
+    onOpenChat: (Long) -> Unit,
+    onGoContacts: () -> Unit,
+    onNewMember: () -> Unit,
+) {
+    val q = LocalQ.current
+    val rows by store.observeConversations().collectAsStateWithLifecycle(initialValue = emptyList())
+    var actionsFor by remember { mutableStateOf<ConversationRow?>(null) }
+    var confirmDelete by remember { mutableStateOf<ConversationRow?>(null) }
+
+    Column(Modifier.fillMaxSize().statusBarsPadding()) {
+        Row(
+            Modifier.fillMaxWidth().height(64.dp).padding(start = 20.dp, end = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            // 顶栏上的身份胶囊：点开的是身份面板，不是直接切换
+            Row(
+                Modifier
+                    .clip(CircleShape)
+                    .background(q.surface)
+                    .border(1.dp, q.lineSoft, CircleShape)
+                    .clickable(onClick = onOpenPanel)
+                    .padding(start = 6.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Avatar(member.name, member.tint, 24.dp)
+                Text(member.name, style = QType.sub, color = q.ink)
+                Icon(QIcons.chevronDown, contentDescription = "打开身份面板", tint = q.inkFaint, modifier = Modifier.size(16.dp))
+            }
+            Spacer(Modifier.weight(1f))
+            QButton("新成员", onNewMember, variant = BtnVariant.Tonal, size = BtnSize.Sm, icon = QIcons.plus)
+        }
+        Text(
+            vault.systemName,
+            style = QType.over,
+            color = q.inkFaint,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
+        )
+
+        if (rows.isEmpty()) {
+            EmptyState(
+                modifier = Modifier.weight(1f),
+                icon = QIcons.message,
+                title = "还没有人和${member.name}说过话",
+                desc = "通讯录里已经有同住的成员。去找一位聊聊，第一句话由你来说。",
+                action = "去通讯录",
+                onAction = onGoContacts,
+            )
+        } else {
+            LazyColumn(
+                Modifier.weight(1f),
+                contentPadding = PaddingValues(bottom = 24.dp),
+            ) {
+                items(rows, key = { it.conversation.id }) { row ->
+                    ConversationItem(
+                        row = row,
+                        onClick = { onOpenChat(row.conversation.id) },
+                        onLongPress = { actionsFor = row },
+                    )
+                    Box(
+                        Modifier
+                            .padding(start = 76.dp)
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(q.lineSoft),
+                    )
+                }
+            }
+        }
+    }
+
+    actionsFor?.let { target ->
+        val conv = target.conversation
+        QSheet(onDismiss = { actionsFor = null }, title = target.cName, subtitle = conv.lastText.ifBlank { "还没有消息" }) {
+            QButton(
+                text = if (conv.pinned) "取消置顶" else "置顶这段对话",
+                onClick = {
+                    vault.launch { store.setPinned(conv.id, !conv.pinned) }
+                    actionsFor = null
+                },
+                variant = BtnVariant.Tonal,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
+            QButton(
+                text = "删除这段对话",
+                onClick = {
+                    actionsFor = null
+                    confirmDelete = target
+                },
+                variant = BtnVariant.Outlined,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+
+    confirmDelete?.let { target ->
+        val id = target.conversation.id
+        ConfirmDialog(
+            title = "删除这段对话？",
+            body = "只会从${member.name}的世界里消失，对方那边的记录不受影响。图片与录音会一起删除，无法恢复。",
+            confirmText = "删除",
+            onConfirm = {
+                vault.launch {
+                    val media = store.mediaOf(id)
+                    store.deleteConversation(id)
+                    store.deleteMedia(media)
+                }
+            },
+            onDismiss = { confirmDelete = null },
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ConversationItem(row: ConversationRow, onClick: () -> Unit, onLongPress: () -> Unit) {
+    val q = LocalQ.current
+    val conv = row.conversation
+    val now = remember { System.currentTimeMillis() }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 76.dp)
+            .combinedClickable(onClick = onClick, onLongClick = onLongPress)
+            .padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box {
+            Avatar(row.cName, row.cTint, 44.dp)
+            if (conv.pinned) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(q.primary)
+                        .border(2.dp, q.bg, CircleShape),
+                )
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    row.cName,
+                    style = QType.sub,
+                    color = q.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    TimeText.listLabel(conv.lastAt, now),
+                    style = QType.monoSmall,
+                    color = q.inkFaint,
+                    modifier = Modifier.padding(start = 8.dp),
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
+                Text(
+                    conv.lastText,
+                    style = QType.small,
+                    color = q.inkFaint,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (conv.unread > 0) {
+                    UnreadBadge(conv.unread)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UnreadBadge(count: Int) {
+    val q = LocalQ.current
+    Box(
+        Modifier
+            .padding(start = 8.dp)
+            .heightIn(min = 18.dp)
+            .clip(CircleShape)
+            .background(q.error)
+            .padding(horizontal = 6.dp, vertical = 1.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            if (count > 99) "99+" else count.toString(),
+            color = Color.White,
+            fontSize = 10.sp,
+            lineHeight = 14.sp,
+            fontWeight = FontWeight.Bold,
+        )
+    }
+}
+
+/* ----------------------------------------------------------------------------
+ * 通讯录
+ * ------------------------------------------------------------------------- */
+
+@Composable
+fun ContactsTab(
+    store: MemberStore,
+    vault: Vault,
+    onOpenChat: (Long) -> Unit,
+    onNewContact: () -> Unit,
+    onEditContact: (Contact) -> Unit,
+) {
+    val q = LocalQ.current
+    val contacts by store.observeContacts().collectAsStateWithLifecycle(initialValue = emptyList())
+    var actionsFor by remember { mutableStateOf<Contact?>(null) }
+    var deleteTarget by remember { mutableStateOf<Contact?>(null) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+
+    fun open(contact: Contact) {
+        scope.launch {
+            val id = store.conversationWith(contact.id)
+            onOpenChat(id)
+        }
+    }
+
+    Column(Modifier.fillMaxSize().statusBarsPadding()) {
+        Row(
+            Modifier.fillMaxWidth().height(64.dp).padding(start = 20.dp, end = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("通讯录", style = QType.h2, color = q.ink, modifier = Modifier.weight(1f))
+            QIconButton(QIcons.plus, onNewContact, contentDescription = "新建联系人", filled = true)
+        }
+        val members = contacts.filter { it.memberId != null }
+        val others = contacts.filter { it.memberId == null }
+        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 24.dp)) {
+            item {
+                InfoBanner(
+                    "成员之间自动互为好友。新成员住进来时，所有人的通讯录里都会多出 TA。",
+                    Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                )
+            }
+            if (contacts.isEmpty()) {
+                item {
+                    EmptyState(
+                        modifier = Modifier.fillMaxWidth(),
+                        icon = QIcons.moon,
+                        title = "这里还只有你一个人",
+                        desc = "在「我」里新建一位成员，TA 会自动出现在所有人的通讯录里。",
+                        action = null,
+                        onAction = {},
+                    )
+                }
+            }
+            if (members.isNotEmpty()) {
+                item { SectionTitle("同住的成员") }
+                items(members, key = { it.id }) { contact ->
+                    ContactRow(contact, "同住的成员", onClick = { open(contact) })
+                }
+            }
+            if (others.isNotEmpty()) {
+                item { SectionTitle("其他联系人") }
+                items(others, key = { it.id }) { contact ->
+                    ContactRow(
+                        contact,
+                        contact.bio.ifBlank { "长按可编辑或删除" },
+                        onClick = { open(contact) },
+                        onLongPress = { actionsFor = contact },
+                    )
+                }
+            }
+        }
+    }
+
+    actionsFor?.let { target ->
+        QSheet(onDismiss = { actionsFor = null }, title = target.name, subtitle = target.bio.ifBlank { "其他联系人" }) {
+            QButton(
+                "编辑资料",
+                {
+                    actionsFor = null
+                    onEditContact(target)
+                },
+                variant = BtnVariant.Tonal,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
+            QButton(
+                "删除联系人",
+                {
+                    actionsFor = null
+                    deleteTarget = target
+                },
+                variant = BtnVariant.Outlined,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+
+    deleteTarget?.let { target ->
+        ConfirmDialog(
+            title = "删除「${target.name}」？",
+            body = "与 TA 的对话、图片与录音会一起删除，无法恢复。",
+            confirmText = "删除",
+            onConfirm = {
+                vault.launch {
+                    val conv = store.conversationByContact(target.id)
+                    val media = conv?.let { store.mediaOf(it.id) } ?: emptyList()
+                    store.deleteContact(target.id)
+                    store.deleteMedia(media)
+                }
+            },
+            onDismiss = { deleteTarget = null },
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ContactRow(contact: Contact, subtitle: String, onClick: () -> Unit, onLongPress: (() -> Unit)? = null) {
+    val q = LocalQ.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 68.dp)
+            .then(
+                if (onLongPress != null) {
+                    Modifier.combinedClickable(onClick = onClick, onLongClick = onLongPress)
+                } else {
+                    Modifier.clickable(onClick = onClick)
+                },
+            )
+            .padding(horizontal = 20.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Avatar(contact.name, contact.tint, 40.dp)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(contact.name, style = QType.sub, color = q.ink, maxLines = 1)
+            Text(subtitle, style = QType.small, color = q.inkFaint, maxLines = 1)
+        }
+        Icon(QIcons.chevronRight, contentDescription = null, tint = q.inkFaint, modifier = Modifier.size(18.dp))
+    }
+}
+
+/* ----------------------------------------------------------------------------
+ * 我
+ * ------------------------------------------------------------------------- */
+
+@Composable
+fun SelfTab(
+    vault: Vault,
+    member: Member,
+    members: List<Member>,
+    onOpenPanel: () -> Unit,
+    onEditSelf: () -> Unit,
+    onNewMember: () -> Unit,
+) {
+    val q = LocalQ.current
+    val secure by vault.secure.collectAsStateWithLifecycle()
+    val gate by vault.gate.collectAsStateWithLifecycle()
+        Column(
+            Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .verticalScroll(rememberScrollState()),
+        ) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(vault.systemName, style = QType.over, color = q.inkFaint)
+                Text("我", style = QType.h2, color = q.ink)
+            }
+            QTag("当前身份", modifier = Modifier)
+        }
+
+        Panel(Modifier.padding(horizontal = 20.dp), padding = 20.dp) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Avatar(member.name, member.tint, 56.dp)
+                Spacer(Modifier.width(16.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(member.name, style = QType.h2, color = q.ink, maxLines = 1)
+                    Text(member.bio.ifBlank { "还没有介绍" }, style = QType.small, color = q.inkSoft, maxLines = 2)
+                }
+            }
+            Row(Modifier.padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                QButton(
+                    "切换身份",
+                    onOpenPanel,
+                    variant = BtnVariant.Filled,
+                    icon = QIcons.layers,
+                    modifier = Modifier.weight(1f),
+                )
+                QButton("编辑资料", onEditSelf, variant = BtnVariant.Tonal, modifier = Modifier.weight(1f))
+            }
+        }
+
+        SectionTitle("个性化外观", Modifier.padding(horizontal = 4.dp))
+        Panel(Modifier.padding(horizontal = 20.dp), padding = 16.dp) {
+            Text("强调色", style = QType.label, color = q.inkSoft)
+            Spacer(Modifier.height(10.dp))
+            SwatchRow(member.accent) { id ->
+                vault.launch { vault.updateMember(member.copy(accent = id)) }
+            }
+            Spacer(Modifier.height(16.dp))
+            Text("明暗", style = QType.label, color = q.inkSoft)
+            Spacer(Modifier.height(10.dp))
+            val modes = listOf("LIGHT", "DARK", "SYSTEM")
+            Segmented(listOf("浅色", "深色", "跟随系统"), modes.indexOf(member.mode).coerceAtLeast(0), onSelect = { index ->
+                vault.launch { vault.updateMember(member.copy(mode = modes[index])) }
+            })
+            Text(
+                "外观跟着成员走：换成谁，就用谁喜欢的样子。",
+                style = QType.small,
+                color = q.inkFaint,
+                modifier = Modifier.padding(top = 12.dp),
+            )
+        }
+
+        SectionTitle("同住的成员 · ${members.size} 人", Modifier.padding(horizontal = 4.dp))
+        Panel(Modifier.padding(horizontal = 20.dp), padding = 16.dp) {
+            members.forEachIndexed { index, m ->
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = m.id != member.id) { onOpenPanel() },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Avatar(m.name, m.tint, 32.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Text(m.name, style = QType.sub, color = q.ink, modifier = Modifier.weight(1f), maxLines = 1)
+                    if (m.id == member.id) {
+                        Text("醒着", style = QType.small, color = q.primary)
+                    } else {
+                        Icon(QIcons.chevronRight, contentDescription = "切换到${m.name}", tint = q.inkFaint, modifier = Modifier.size(18.dp))
+                    }
+                }
+                if (index != members.lastIndex) DividerLine()
+            }
+            Spacer(Modifier.height(8.dp))
+            QButton(
+                "请新成员住进来",
+                onNewMember,
+                variant = BtnVariant.Tonal,
+                size = BtnSize.Sm,
+                icon = QIcons.plus,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        SectionTitle("隐私守护", Modifier.padding(horizontal = 4.dp))
+        Panel(Modifier.padding(horizontal = 20.dp), padding = 16.dp) {
+            SwitchRow(
+                "阻止截屏与最近任务预览",
+                "打开后，这个应用的内容无法被截屏，最近任务里只显示空白。",
+                secure,
+            ) { vault.setSecure(it) }
+            DividerLine()
+            SwitchRow(
+                "切换身份前验证锁屏",
+                "打开身份面板之前，先用手机的锁屏密码或指纹确认是你。",
+                gate,
+            ) { vault.setGate(it) }
+        }
+
+        SectionTitle("关于", Modifier.padding(horizontal = 4.dp))
+        InfoBanner(
+            "长夜听雪没有申请联网权限，系统层面就无法把这里的数据发出去。" +
+                "每位成员的对话、图片与录音各自独立保存，只在本机。",
+            Modifier.padding(horizontal = 20.dp),
+        )
+        Text(
+            "长夜听雪 · Nocturne Snow 0.1.0",
+            style = QType.small,
+            color = q.inkFaint,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 20.dp),
+        )
+    }
+}
+
+/* ----------------------------------------------------------------------------
+ * 通用空状态
+ * ------------------------------------------------------------------------- */
+
+@Composable
+fun EmptyState(
+    modifier: Modifier,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    desc: String,
+    action: String?,
+    onAction: () -> Unit,
+) {
+    val q = LocalQ.current
+    Column(
+        modifier.padding(horizontal = 32.dp, vertical = 40.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            Modifier.size(56.dp).clip(CircleShape).background(q.soft),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, contentDescription = null, tint = q.primary, modifier = Modifier.size(24.dp))
+        }
+        Text(title, style = QType.h3, color = q.ink, modifier = Modifier.padding(top = 16.dp))
+        Text(desc, style = QType.small, color = q.inkSoft, modifier = Modifier.padding(top = 6.dp))
+        if (action != null) {
+            QButton(action, onAction, variant = BtnVariant.Tonal, size = BtnSize.Sm, modifier = Modifier.padding(top = 16.dp))
+        }
+    }
+}

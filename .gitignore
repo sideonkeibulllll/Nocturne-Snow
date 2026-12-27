@@ -1,0 +1,15 @@
+# Gradle 构建产物
+.gradle/
+build/
+
+# 本机专属配置与 IDE
+local.properties
+.idea/
+*.iml
+.DS_Store
+.cxx/
+.externalNativeBuild/
+captures/
+
+# WorkBuddy 在本项目里的工作记录（本机私有，不进仓库）
+.workbuddy/

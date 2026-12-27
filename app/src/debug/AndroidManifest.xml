@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 仅 debug 构建存在：供 adb 广播触发的自检探针，用来在没有界面的情况下验证数据层。 -->
+    <application>
+        <receiver
+            android:name=".probe.ProbeReceiver"
+            android:exported="true" />
+    </application>
+</manifest>

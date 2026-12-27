@@ -1,0 +1,266 @@
+package com.nocturne.snow.ui
+
+import android.app.Activity
+import android.app.KeyguardManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nocturne.snow.data.Contact
+import com.nocturne.snow.data.Member
+import com.nocturne.snow.data.MemberStore
+import com.nocturne.snow.data.Vault
+import com.nocturne.snow.theme.LocalQ
+import com.nocturne.snow.theme.QEase
+import com.nocturne.snow.theme.QIcons
+import com.nocturne.snow.theme.QType
+
+/** 当前醒着的这一位成员的世界：三个标签页 + 盖在上面的聊天页。 */
+@Composable
+fun MemberSpace(
+    vault: Vault,
+    member: Member,
+    store: MemberStore,
+    onSwitchRequest: (Member) -> Unit,
+) {
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    var chatId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var lastChatId by remember { mutableStateOf<Long?>(null) }
+    var panel by remember { mutableStateOf(false) }
+    var editor by remember { mutableStateOf<EditorRequest?>(null) }
+    val gate by vault.gate.collectAsStateWithLifecycle()
+    val members by vault.members.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val toast = LocalToast.current
+
+    SideEffect { if (chatId != null) lastChatId = chatId }
+
+    val gateLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == Activity.RESULT_OK) panel = true
+        else toast("没有通过验证，身份面板没有打开")
+    }
+
+    // 打开身份面板要经过一道门：按设置先验证锁屏。真正切换还要在面板里「按住」。
+    fun requestPanel() {
+        if (!gate) {
+            panel = true
+            return
+        }
+        val manager = context.getSystemService(KeyguardManager::class.java)
+        if (manager == null || !manager.isKeyguardSecure) {
+            toast("手机还没有设置锁屏，暂时无法验证。可以到「我」里关掉「切换身份前验证锁屏」")
+            return
+        }
+        val intent = manager.createConfirmDeviceCredentialIntent("确认是你", "换一个身份之前，先验证一下锁屏")
+        if (intent != null) gateLauncher.launch(intent) else panel = true
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        Box(Modifier.weight(1f)) {
+            AnimatedContent(
+                targetState = tab,
+                transitionSpec = { fadeIn(tween(220, easing = QEase.standard)) togetherWith fadeOut(tween(140, easing = QEase.accel)) },
+                label = "tab",
+            ) { current ->
+                when (current) {
+                    0 -> ConversationsTab(
+                        member = member,
+                        store = store,
+                        onOpenPanel = { requestPanel() },
+                        onOpenChat = { chatId = it },
+                        onGoContacts = { tab = 1 },
+                        onNewMember = { editor = EditorRequest.NewMember },
+                        vault = vault,
+                    )
+                    1 -> ContactsTab(
+                        store = store,
+                        vault = vault,
+                        onOpenChat = { chatId = it },
+                        onNewContact = { editor = EditorRequest.NewContact },
+                        onEditContact = { editor = EditorRequest.EditContact(it) },
+                    )
+                    else -> SelfTab(
+                        vault = vault,
+                        member = member,
+                        members = members,
+                        onOpenPanel = { requestPanel() },
+                        onEditSelf = { editor = EditorRequest.EditMember(member) },
+                        onNewMember = { editor = EditorRequest.NewMember },
+                    )
+                }
+            }
+        }
+        BottomBar(tab, onSelect = { tab = it })
+    }
+
+    // 聊天页从右侧滑入，盖住标签页
+    AnimatedVisibility(
+        visible = chatId != null,
+        enter = slideInHorizontally(tween(380, easing = QEase.emphasized)) { it } + fadeIn(tween(200)),
+        exit = slideOutHorizontally(tween(220, easing = QEase.accel)) { it } + fadeOut(tween(160)),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        val id = chatId ?: lastChatId
+        if (id != null) {
+            ChatScreen(
+                vault = vault,
+                me = member,
+                store = store,
+                conversationId = id,
+                onBack = { chatId = null },
+            )
+        }
+    }
+
+    if (panel) {
+        IdentityPanel(
+            vault = vault,
+            current = member,
+            onDismiss = { panel = false },
+            onSwitch = { target ->
+                panel = false
+                onSwitchRequest(target)
+            },
+            onEditMember = { editor = EditorRequest.EditMember(it) },
+            onNewMember = { editor = EditorRequest.NewMember },
+        )
+    }
+
+    when (val request = editor) {
+        null -> Unit
+        EditorRequest.NewMember -> MemberEditor(
+            title = "请一位新成员住进来",
+            confirmText = "住进来",
+            initial = null,
+            onDismiss = { editor = null },
+            onSave = { name, bio, tint, accent, mode ->
+                vault.launch {
+                    if (!vault.createMember(name, bio, tint, accent, mode)) toast("名字不能为空")
+                }
+            },
+        )
+        is EditorRequest.EditMember -> MemberEditor(
+            title = "编辑资料",
+            confirmText = "保存",
+            initial = request.member,
+            onDismiss = { editor = null },
+            onSave = { name, bio, tint, accent, mode ->
+                val target = request.member
+                vault.launch { vault.updateMember(target.copy(name = name, bio = bio, tint = tint, accent = accent, mode = mode)) }
+            },
+        )
+        is EditorRequest.NewContact -> ContactEditor(
+            title = "新建联系人",
+            initial = null,
+            onDismiss = { editor = null },
+            onSave = { name, bio, tint ->
+                vault.launch {
+                    if (name.isBlank()) {
+                        toast("名字不能为空")
+                    } else {
+                        store.createContact(name, bio, tint)
+                    }
+                }
+            },
+        )
+        is EditorRequest.EditContact -> ContactEditor(
+            title = "编辑联系人",
+            initial = request.contact,
+            onDismiss = { editor = null },
+            onSave = { name, bio, tint ->
+                vault.launch { store.updateContact(request.contact.copy(name = name, bio = bio, tint = tint)) }
+            },
+        )
+    }
+}
+
+sealed interface EditorRequest {
+    data object NewMember : EditorRequest
+    data class EditMember(val member: Member) : EditorRequest
+    data object NewContact : EditorRequest
+    data class EditContact(val contact: Contact) : EditorRequest
+}
+
+@Composable
+private fun BottomBar(selected: Int, onSelect: (Int) -> Unit) {
+    val q = LocalQ.current
+    val items = listOf("会话" to QIcons.message, "通讯录" to QIcons.person, "我" to QIcons.moon)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(q.surface.copy(alpha = 0.96f))
+            .navigationBarsPadding()
+            .height(64.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        items.forEachIndexed { index, (label, icon) ->
+            val on = index == selected
+            Column(
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .height(64.dp)
+                    .clickable { onSelect(index) },
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
+            ) {
+                TabIcon(icon, label, on)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TabIcon(icon: ImageVector, label: String, on: Boolean) {
+    val q = LocalQ.current
+    val color = if (on) q.primary else q.inkFaint
+    Row(
+        Modifier
+            .clip(CircleShape)
+            .background(if (on) q.soft else androidx.compose.ui.graphics.Color.Transparent)
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(icon, contentDescription = label, tint = color, modifier = Modifier.size(20.dp))
+        Text(label, style = QType.label, color = color)
+    }
+}

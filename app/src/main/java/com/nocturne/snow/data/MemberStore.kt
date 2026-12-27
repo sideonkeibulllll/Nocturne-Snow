@@ -1,0 +1,290 @@
+package com.nocturne.snow.data
+
+import androidx.room.withTransaction
+import kotlinx.coroutines.flow.Flow
+import java.io.Closeable
+import java.io.File
+import java.io.IOException
+import java.util.UUID
+
+/**
+ * 一位成员「眼里的世界」：独立数据库 + 独立媒体目录。
+ *
+ * 所有读写都必须经过这里，并且只碰这位成员自己的文件——另一位成员的数据在物理上不在这个库里。
+ */
+class MemberStore(
+    val memberId: Long,
+    private val db: MemberDatabase,
+    val mediaDir: File,
+) : Closeable {
+
+    private val contacts = db.contactDao()
+    private val conversations = db.conversationDao()
+    private val messages = db.messageDao()
+
+    fun observeContacts(): Flow<List<Contact>> = contacts.observeAll()
+    fun observeConversations(): Flow<List<ConversationRow>> = conversations.observeAll()
+    fun observeConversation(id: Long): Flow<ConversationRow?> = conversations.observeById(id)
+    fun observeMessages(conversationId: Long): Flow<List<Message>> = messages.observe(conversationId)
+    fun observeUnread(): Flow<Int> = conversations.observeUnread()
+
+    suspend fun contact(id: Long): Contact? = contacts.byId(id)
+    suspend fun conversation(id: Long): Conversation? = conversations.byId(id)
+    suspend fun unreadTotal(): Int = conversations.unreadTotal()
+
+    /** 成员之间自动互为好友：确保通讯录里有这位成员，且资料保持同步。 */
+    private suspend fun touchContact(member: Member) {
+        val existing = contacts.byMemberId(member.id)
+        if (existing == null) {
+            contacts.insert(
+                Contact(
+                    memberId = member.id,
+                    name = member.name,
+                    tint = member.tint,
+                    bio = member.bio,
+                    createdAt = System.currentTimeMillis(),
+                ),
+            )
+        } else if (existing.name != member.name || existing.tint != member.tint || existing.bio != member.bio) {
+            contacts.update(existing.copy(name = member.name, tint = member.tint, bio = member.bio))
+        }
+    }
+
+    suspend fun syncContacts(members: List<Member>) {
+        members.forEach { touchContact(it) }
+    }
+
+    suspend fun ensureContact(member: Member): Contact {
+        touchContact(member)
+        return contacts.byMemberId(member.id)!!
+    }
+
+    /** 找到或创建与某位联系人的会话，返回会话 id。 */
+    suspend fun conversationWith(contactId: Long): Long {
+        conversations.byContactId(contactId)?.let { return it.id }
+        return conversations.insert(Conversation(contactId = contactId))
+    }
+
+    suspend fun setDraft(conversationId: Long, draft: String) {
+        val c = conversations.byId(conversationId) ?: return
+        if (c.draft != draft) conversations.update(c.copy(draft = draft))
+    }
+
+    suspend fun markRead(conversationId: Long) {
+        val c = conversations.byId(conversationId) ?: return
+        if (c.unread != 0) conversations.update(c.copy(unread = 0))
+    }
+
+    suspend fun setPinned(conversationId: Long, pinned: Boolean) {
+        val c = conversations.byId(conversationId) ?: return
+        conversations.update(c.copy(pinned = pinned))
+    }
+
+    suspend fun updateContact(contact: Contact) = contacts.update(contact)
+
+    /** 新建一位不属于任何成员的普通联系人。 */
+    suspend fun createContact(name: String, bio: String, tint: String): Contact {
+        val id = contacts.insert(
+            Contact(name = name.trim(), bio = bio.trim(), tint = tint, createdAt = System.currentTimeMillis()),
+        )
+        return contacts.byId(id)!!
+    }
+
+    /**
+     * 把一条消息写进这位成员的世界。
+     *
+     * @param senderContactId null = 这位成员自己说的；否则是联系人说的。
+     * @param unread 这条消息是否计入未读（只有「别人发来、而这位成员不在场」时才为 true）。
+     */
+    suspend fun insert(
+        conversationId: Long,
+        senderContactId: Long?,
+        content: Content,
+        createdAt: Long,
+        unread: Boolean,
+        status: String = Message.STATUS_SENT,
+    ): Message {
+        var insertedId = 0L
+        db.withTransaction {
+            val mediaName = when (content) {
+                is Content.Image -> houseFile(content.file, "jpg")
+                is Content.Voice -> houseFile(content.file, "m4a")
+                is Content.Text -> null
+            }
+            insertedId = messages.insert(
+                Message(
+                    conversationId = conversationId,
+                    senderContactId = senderContactId,
+                    kind = when (content) {
+                        is Content.Text -> Message.KIND_TEXT
+                        is Content.Image -> Message.KIND_IMAGE
+                        is Content.Voice -> Message.KIND_VOICE
+                    },
+                    text = (content as? Content.Text)?.text ?: "",
+                    media = mediaName,
+                    durationMs = (content as? Content.Voice)?.durationMs ?: 0,
+                    createdAt = createdAt,
+                    status = status,
+                ),
+            )
+            val conv = conversations.byId(conversationId) ?: return@withTransaction
+            conversations.update(
+                conv.copy(
+                    lastText = content.preview(),
+                    lastAt = createdAt,
+                    unread = conv.unread + if (unread) 1 else 0,
+                ),
+            )
+        }
+        return messages.byId(insertedId)!!
+    }
+
+    /** 先登记一条「发送中」的占位消息（图片落盘期间使用），随后用 [finalize] 补全。 */
+    suspend fun insertPending(conversationId: Long, senderContactId: Long?, kind: String, placeholder: String, createdAt: Long): Long {
+        var id = 0L
+        db.withTransaction {
+            id = messages.insert(
+                Message(
+                    conversationId = conversationId,
+                    senderContactId = senderContactId,
+                    kind = kind,
+                    text = placeholder,
+                    createdAt = createdAt,
+                    status = Message.STATUS_SENDING,
+                ),
+            )
+            conversations.byId(conversationId)?.let { conversations.update(it.copy(lastText = "…", lastAt = createdAt)) }
+        }
+        return id
+    }
+
+    /** 把临时文件搬进这位成员的媒体目录，返回文件名。 */
+    private fun houseFile(source: File, ext: String): String {
+        mediaDir.mkdirs()
+        val name = "${UUID.randomUUID()}.$ext"
+        val target = File(mediaDir, name)
+        if (source.absolutePath == target.absolutePath) return name
+        if (!source.renameTo(target)) {
+            source.copyTo(target, overwrite = true)
+            source.delete()
+        }
+        return name
+    }
+
+    /** 用已经落在自己媒体目录里的文件补全一条占位消息。 */
+    suspend fun finalize(messageId: Long, content: Content, createdAt: Long) {
+        val m = messages.byId(messageId) ?: return
+        val mediaName = when (content) {
+            is Content.Image -> houseFile(content.file, "jpg")
+            is Content.Voice -> houseFile(content.file, "m4a")
+            is Content.Text -> null
+        }
+        db.withTransaction {
+            messages.update(
+                m.copy(
+                    kind = when (content) {
+                        is Content.Text -> Message.KIND_TEXT
+                        is Content.Image -> Message.KIND_IMAGE
+                        is Content.Voice -> Message.KIND_VOICE
+                    },
+                    text = (content as? Content.Text)?.text ?: "",
+                    media = mediaName,
+                    durationMs = (content as? Content.Voice)?.durationMs ?: 0,
+                    createdAt = createdAt,
+                    status = Message.STATUS_SENT,
+                ),
+            )
+            conversations.byId(m.conversationId)?.let { conversations.update(it.copy(lastText = content.preview(), lastAt = createdAt)) }
+        }
+    }
+
+    /** 用现成的媒体文件补全占位消息（镜像写入时用：文件已经在目录里）。 */
+    suspend fun finalizeWithMedia(messageId: Long, kind: String, mediaName: String, durationMs: Int, createdAt: Long) {
+        val m = messages.byId(messageId) ?: return
+        db.withTransaction {
+            messages.update(m.copy(kind = kind, media = mediaName, durationMs = durationMs, createdAt = createdAt, status = Message.STATUS_SENT))
+            val preview = if (kind == Message.KIND_IMAGE) "[图片]" else "[语音] ${(durationMs + 999) / 1000}″"
+            conversations.byId(m.conversationId)?.let { conversations.update(it.copy(lastText = preview, lastAt = createdAt)) }
+        }
+    }
+
+    suspend fun markFailed(messageId: Long) {
+        messages.byId(messageId)?.let { messages.update(it.copy(status = Message.STATUS_FAILED)) }
+    }
+
+    suspend fun message(id: Long): Message? = messages.byId(id)
+
+    suspend fun contactByMemberId(memberId: Long): Contact? = contacts.byMemberId(memberId)
+
+    suspend fun conversationByContact(contactId: Long): Conversation? = conversations.byContactId(contactId)
+
+    /**
+     * 镜像写入：另一位成员和我说了同一句话，这句话要出现在 TA 自己的世界里。
+     * 媒体文件已经由调用方放进本目录，这里只登记。
+     */
+    suspend fun insertMirrored(
+        conversationId: Long,
+        senderContactId: Long?,
+        kind: String,
+        mediaName: String?,
+        durationMs: Int,
+        text: String,
+        createdAt: Long,
+        unread: Boolean,
+    ) {
+        db.withTransaction {
+            messages.insert(
+                Message(
+                    conversationId = conversationId,
+                    senderContactId = senderContactId,
+                    kind = kind,
+                    text = text,
+                    media = mediaName,
+                    durationMs = durationMs,
+                    createdAt = createdAt,
+                ),
+            )
+            val preview = when (kind) {
+                Message.KIND_IMAGE -> "[图片]"
+                Message.KIND_VOICE -> "[语音] ${(durationMs + 999) / 1000}″"
+                else -> text
+            }
+            conversations.byId(conversationId)?.let {
+                conversations.update(it.copy(lastText = preview, lastAt = createdAt, unread = it.unread + if (unread) 1 else 0))
+            }
+        }
+    }
+
+    suspend fun mediaOf(conversationId: Long): List<String> = conversations.mediaOf(conversationId)
+
+    suspend fun clearMessages(conversationId: Long) {
+        db.withTransaction { messages.deleteOf(conversationId) }
+    }
+
+    suspend fun deleteConversation(conversationId: Long) {
+        db.withTransaction { conversations.delete(conversationId) }
+    }
+
+    suspend fun deleteContact(contactId: Long) {
+        db.withTransaction { contacts.delete(contactId) }
+    }
+
+    fun deleteMedia(names: List<String>) {
+        names.forEach { File(mediaDir, it).delete() }
+    }
+
+    fun mediaFile(name: String): File = File(mediaDir, name)
+
+    /** 把一份媒体文件复制到另一位成员的媒体目录，返回那边的文件名（同名）。 */
+    fun copyMediaIn(source: File): String {
+        mediaDir.mkdirs()
+        val target = File(mediaDir, source.name)
+        if (!target.exists()) source.copyTo(target, overwrite = true)
+        return source.name
+    }
+
+    @Throws(IOException::class)
+    override fun close() {
+        db.close()
+    }
+}

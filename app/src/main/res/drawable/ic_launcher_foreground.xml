@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 长夜里的一弯月 -->
+    <path
+        android:fillColor="#E5EDE9"
+        android:pathData="M63,30 A20,20 0 1,0 63,70 A16,16 0 0,1 63,30 Z" />
+    <!-- 三片雪 -->
+    <path
+        android:fillColor="#DDF3ED"
+        android:pathData="M39,44 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0" />
+    <path
+        android:fillColor="#DDF3ED"
+        android:pathData="M68,76 a2,2 0 1,0 4,0 a2,2 0 1,0 -4,0" />
+    <path
+        android:fillColor="#DDF3ED"
+        android:pathData="M36,70 a2,2 0 1,0 4,0 a2,2 0 1,0 -4,0" />
+</vector>
