@@ -8,7 +8,7 @@
 - APK 用 application/octet-stream
 - HEAD 支持 + 客户端中断不刷 traceback
 
-用法：python _fileserve.py [端口]   默认 8903
+用法：python _fileserve.py [端口]   默认 8904
 """
 import http.server
 import os
@@ -17,7 +17,7 @@ import socket
 import sys
 import urllib.parse
 
-PORT = 8903
+PORT = 8904
 DOC = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'release')
 VER_RE = re.compile(r'v(\d+)\.(\d+)\.(\d+)')
 RANGE_RE = re.compile(r'bytes=(\d*)-(\d*)$')
