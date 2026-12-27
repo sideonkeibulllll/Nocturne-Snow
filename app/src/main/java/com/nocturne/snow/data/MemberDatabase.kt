@@ -721,6 +721,9 @@ interface ConversationDao {
     @Query("SELECT * FROM conversations WHERE contactId = :contactId")
     suspend fun byContactId(contactId: Long): Conversation?
 
+    @Query("SELECT * FROM conversations ORDER BY id")
+    suspend fun all(): List<Conversation>
+
     @Insert
     suspend fun insert(conversation: Conversation): Long
 
@@ -744,6 +747,9 @@ interface ConversationDao {
 interface MessageDao {
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY createdAt, id")
     fun observe(conversationId: Long): Flow<List<Message>>
+
+    @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY createdAt, id")
+    suspend fun allOf(conversationId: Long): List<Message>
 
     @Query("SELECT COUNT(*) FROM messages")
     fun observeTotalCount(): Flow<Int>

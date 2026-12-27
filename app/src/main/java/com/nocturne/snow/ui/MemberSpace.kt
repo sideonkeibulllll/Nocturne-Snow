@@ -84,6 +84,8 @@ fun MemberSpace(
     var pendingGroupPolls by remember { mutableStateOf(false) }
     var selfProfile by rememberSaveable { mutableStateOf(false) }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
+    // 解包查看已删除的文字（全屏，从设置页滑入）
+    var keptOpen by rememberSaveable { mutableStateOf(false) }
     // 朋友圈页（全屏，从「我」页入口滑入）
     var momentsOpen by rememberSaveable { mutableStateOf(false) }
     var contactProfileId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -356,6 +358,20 @@ fun MemberSpace(
             vault = vault,
             member = member,
             onBack = { settingsOpen = false },
+            onOpenKept = { keptOpen = true },
+        )
+    }
+
+    // 已删除的文字：从设置页解包进入，盖在设置页之上；返回键回到设置页
+    AnimatedVisibility(
+        visible = keptOpen,
+        enter = slideInHorizontally(tween(380, easing = QEase.emphasized)) { it } + fadeIn(tween(200)),
+        exit = slideOutHorizontally(tween(220, easing = QEase.accel)) { it } + fadeOut(tween(160)),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        KeptScreen(
+            vault = vault,
+            onBack = { keptOpen = false },
         )
     }
 
@@ -385,6 +401,7 @@ fun MemberSpace(
             ContactProfileScreen(
                 store = store,
                 contactId = cid,
+                members = members,
                 onBack = { contactProfileId = null },
                 onGone = { contactProfileId = null },
                 onMessage = { contact ->

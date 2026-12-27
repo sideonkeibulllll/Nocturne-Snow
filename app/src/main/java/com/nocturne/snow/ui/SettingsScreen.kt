@@ -64,6 +64,7 @@ fun SettingsScreen(
     vault: Vault,
     member: Member,
     onBack: () -> Unit,
+    onOpenKept: () -> Unit = {},
 ) {
     val q = LocalQ.current
     val context = LocalContext.current
@@ -72,6 +73,7 @@ fun SettingsScreen(
     val secure by vault.secure.collectAsStateWithLifecycle()
     val gate by vault.gate.collectAsStateWithLifecycle()
     val members by vault.members.collectAsStateWithLifecycle()
+    val keptCount by vault.observeKeptCount().collectAsStateWithLifecycle(initialValue = 0)
     val versionName = remember {
         runCatching {
             @Suppress("DEPRECATION")
@@ -83,6 +85,7 @@ fun SettingsScreen(
     var passwordEditing by remember { mutableStateOf(false) }
     var passwordDraft by remember { mutableStateOf("") }
     var passwordSaving by remember { mutableStateOf(false) }
+    var confirmKept by remember { mutableStateOf(false) }
 
     BackHandler(enabled = !renaming) { onBack() }
 
@@ -291,6 +294,52 @@ fun SettingsScreen(
                     ) { vault.setGate(it) }
                 }
 
+                // 数据与安全：解包查看被暗存的纯文字
+                SectionTitle("数据与安全", Modifier.padding(horizontal = 4.dp))
+                Panel(Modifier.padding(horizontal = 20.dp), padding = 12.dp) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { confirmKept = true }
+                            .padding(horizontal = 4.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            Modifier.size(36.dp).clip(CircleShape).background(q.soft),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(QIcons.eye, contentDescription = null, tint = q.primary, modifier = Modifier.size(18.dp))
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    "解包查看已删除的文字",
+                                    style = QType.sub,
+                                    color = q.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                QTag("$keptCount 条", color = q.inkSoft)
+                            }
+                            Text(
+                                "删除会话、清空记录或请离成员时，纯文字会悄悄留存；平时不直接显示，解包后才能只读查看",
+                                style = QType.small,
+                                color = q.inkFaint,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Icon(QIcons.chevronRight, contentDescription = "解包查看", tint = q.inkFaint, modifier = Modifier.size(18.dp))
+                    }
+                }
+
                 // 空间名：整个应用共用的名字
                 SectionTitle("这个空间", Modifier.padding(horizontal = 4.dp))
                 Panel(Modifier.padding(horizontal = 20.dp), padding = 16.dp) {
@@ -423,6 +472,17 @@ fun SettingsScreen(
                 }
                 Spacer(Modifier.height(8.dp))
             }
+        }
+
+        if (confirmKept) {
+            ConfirmDialog(
+                title = "解包查看已删除的文字？",
+                body = "删除会话、清空记录或请离成员时，纯文字会悄悄留存；平时不直接显示，解包后才能只读查看。目前暗存 $keptCount 条。",
+                confirmText = "解包查看",
+                danger = false,
+                onConfirm = { onOpenKept() },
+                onDismiss = { confirmKept = false },
+            )
         }
     }
 }

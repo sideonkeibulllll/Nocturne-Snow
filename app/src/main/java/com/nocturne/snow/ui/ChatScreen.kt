@@ -136,6 +136,9 @@ fun ChatScreen(
 
     val row by store.observeConversation(conversationId).collectAsStateWithLifecycle(initialValue = null)
     val messages by store.observeMessages(conversationId).collectAsStateWithLifecycle(initialValue = emptyList())
+    val allMembers by vault.members.collectAsStateWithLifecycle(initialValue = emptyList())
+    // 对方联系人仍指向某位成员，但这位成员已经被请离：历史可看，消息发不出去
+    val departed = row?.cMemberId != null && allMembers.isNotEmpty() && allMembers.none { it.id == row?.cMemberId }
     // 事项投票：只观察这位成员自己的库，未定案数量直接来自真实投票数据
     val polls by store.observePolls(conversationId).collectAsStateWithLifecycle(initialValue = emptyList())
     val openPollCount = polls.count { !it.poll.closed }
@@ -215,7 +218,16 @@ fun ChatScreen(
         if (uri != null) {
             scope.launch {
                 val ok = vault.sendImage(conversationId, speakerState.value, uri)
-                if (!ok) toast("这张图片没有发出去，点气泡上的「重发」再试一次")
+                if (!ok) {
+                    val gone = runCatching { vault.isContactDeparted(conversationId) }.getOrDefault(false)
+                    toast(
+                        if (gone) {
+                            "TA 已经离开，消息发不出去"
+                        } else {
+                            "这张图片没有发出去，点气泡上的「重发」再试一次"
+                        },
+                    )
+                }
             }
         }
     }
@@ -237,7 +249,15 @@ fun ChatScreen(
         val asContact = speakerState.value
         scope.launch {
             val result = vault.send(conversationId, asContact, Content.Sticker(builtinId = builtinId, file = file))
-            if (result.isFailure) toast("表情没有发出去，再试一次")
+            if (result.isFailure) {
+                toast(
+                    if (result.exceptionOrNull() is Vault.ContactGoneException) {
+                        "TA 已经离开，消息发不出去"
+                    } else {
+                        "表情没有发出去，再试一次"
+                    },
+                )
+            }
         }
     }
 
@@ -249,8 +269,12 @@ fun ChatScreen(
         scope.launch {
             val result = vault.send(conversationId, asContact, Content.Text(toSend))
             if (result.isFailure) {
-                text = toSend
-                toast("没有发出去，再试一次")
+                if (result.exceptionOrNull() is Vault.ContactGoneException) {
+                    toast("TA 已经离开，消息发不出去")
+                } else {
+                    text = toSend
+                    toast("没有发出去，再试一次")
+                }
             }
         }
     }
@@ -272,7 +296,15 @@ fun ChatScreen(
         val asContact = speakerState.value
         scope.launch {
             val sent = vault.send(conversationId, asContact, Content.Voice(result.file, result.durationMs))
-            if (sent.isFailure) toast("这段语音没有发出去")
+            if (sent.isFailure) {
+                toast(
+                    if (sent.exceptionOrNull() is Vault.ContactGoneException) {
+                        "TA 已经离开，消息发不出去"
+                    } else {
+                        "这段语音没有发出去"
+                    },
+                )
+            }
         }
     }
 
@@ -352,9 +384,13 @@ fun ChatScreen(
                             QTag("已封存 · 只读", modifier = Modifier.padding(top = 2.dp))
                         } else {
                             Text(
-                                if (row?.cMemberId != null) "同住的成员" else "联系人",
+                                when {
+                                    departed -> "已离开的成员"
+                                    row?.cMemberId != null -> "同住的成员"
+                                    else -> "联系人"
+                                },
                                 style = QType.small,
-                                color = q.inkFaint,
+                                color = if (departed) q.error else q.inkFaint,
                             )
                         }
                     }
@@ -429,7 +465,10 @@ fun ChatScreen(
                                 canRetry = !readOnly,
                                 onRetry = {
                                     scope.launch {
-                                        if (!vault.retryImage(message.id)) toast("还是没有发出去")
+                                        if (!vault.retryImage(message.id)) {
+                                            val gone = runCatching { vault.isContactDeparted(conversationId) }.getOrDefault(false)
+                                            toast(if (gone) "TA 已经离开，消息发不出去" else "还是没有发出去")
+                                        }
                                     }
                                 },
                                 onOpenImage = { viewer = it },
@@ -894,6 +933,8 @@ private fun MessageBubble(
                         Message.STATUS_FAILED -> Text("没发出去", style = QType.monoSmall, color = q.error)
                         else -> Icon(QIcons.check, contentDescription = "已发出", tint = q.inkFaint, modifier = Modifier.size(12.dp))
                     }
+                } else if (message.status == Message.STATUS_FAILED) {
+                    Text("没发出去", style = QType.monoSmall, color = q.error)
                 }
             }
         }

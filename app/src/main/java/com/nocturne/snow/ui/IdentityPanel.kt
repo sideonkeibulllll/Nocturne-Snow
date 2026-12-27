@@ -197,7 +197,7 @@ fun IdentityPanel(
     leaving?.let { target ->
         ConfirmDialog(
             title = "请「${target.name}」离开？",
-            body = "TA 的通讯录、对话、图片与录音都会被删除；其他人世界里与 TA 的对话也会一并消失。这一步无法撤销。",
+            body = "TA 的通讯录、对话、图片与录音都会被删除；这一步无法撤销。",
             confirmText = "请 TA 离开",
             onConfirm = {
                 vault.launch {

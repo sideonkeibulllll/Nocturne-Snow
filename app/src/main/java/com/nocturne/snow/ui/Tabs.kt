@@ -411,6 +411,7 @@ fun ContactsTab(
 ) {
     val q = LocalQ.current
     val contacts by store.observeContacts().collectAsStateWithLifecycle(initialValue = emptyList())
+    val vaultMembers by vault.members.collectAsStateWithLifecycle(initialValue = emptyList())
     var actionsFor by remember { mutableStateOf<Contact?>(null) }
     var deleteTarget by remember { mutableStateOf<Contact?>(null) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
@@ -454,7 +455,10 @@ fun ContactsTab(
             if (members.isNotEmpty()) {
                 item { SectionTitle("同住的成员") }
                 items(members, key = { it.id }) { contact ->
-                    ContactRow(contact, "同住的成员", onClick = { open(contact) })
+                    val departed = contact.memberId != null &&
+                        vaultMembers.isNotEmpty() &&
+                        vaultMembers.none { it.id == contact.memberId }
+                    ContactRow(contact, if (departed) "已离开的成员" else "同住的成员", onClick = { open(contact) })
                 }
             }
             if (others.isNotEmpty()) {

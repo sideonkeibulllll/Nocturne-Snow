@@ -58,9 +58,62 @@ interface MemberDao {
     suspend fun delete(id: Long)
 }
 
-@Database(entities = [Member::class], version = 2, exportSchema = false)
+/**
+ * 暗存的一条纯文字消息：删除会话、清空记录或请离成员时悄悄留存，
+ * 平时不在会话列表、聊天页与搜索里出现，只能在「解包查看」里只读浏览。
+ */
+@Entity(tableName = "kept_messages")
+data class KeptMessage(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    /** 来源类型：[SOURCE_PRIVATE] 私聊 / [SOURCE_GROUP] 群聊。 */
+    val sourceType: String,
+    /** 来源名：私聊是联系人名字，群聊是群名；请离成员时带成员名便于辨认。 */
+    val sourceName: String,
+    /** 发送人名字（「我」显示为成员自己的名字）。 */
+    val senderName: String,
+    val text: String,
+    /** 原消息的发送时间。 */
+    val createdAt: Long,
+    /** 被暗存的时间。 */
+    val keptAt: Long,
+) {
+    companion object {
+        const val SOURCE_PRIVATE = "PRIVATE"
+        const val SOURCE_GROUP = "GROUP"
+    }
+}
+
+/** 交给 Vault 写入 system.db 的一条待暗存文字。 */
+data class KeptText(
+    val sourceType: String,
+    val sourceName: String,
+    val senderName: String,
+    val text: String,
+    val createdAt: Long,
+)
+
+@Dao
+interface KeptMessageDao {
+    @Query("SELECT * FROM kept_messages ORDER BY keptAt DESC, id DESC")
+    fun observeAll(): Flow<List<KeptMessage>>
+
+    @Query("SELECT COUNT(*) FROM kept_messages")
+    fun observeCount(): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM kept_messages")
+    suspend fun count(): Int
+
+    @Insert
+    suspend fun insertAll(messages: List<KeptMessage>)
+
+    @Query("DELETE FROM kept_messages")
+    suspend fun deleteAll()
+}
+
+@Database(entities = [Member::class, KeptMessage::class], version = 3, exportSchema = false)
 abstract class SystemDatabase : RoomDatabase() {
     abstract fun memberDao(): MemberDao
+    abstract fun keptMessageDao(): KeptMessageDao
 
     companion object {
         /** 版本 1 → 2：成员增加账号密码哈希与管理员标记，首位成员（最早住进来的）成为管理员。 */
@@ -71,6 +124,19 @@ abstract class SystemDatabase : RoomDatabase() {
                 db.execSQL(
                     "UPDATE `members` SET `isAdmin` = 1 " +
                         "WHERE `id` = (SELECT `id` FROM `members` ORDER BY `createdAt`, `id` LIMIT 1)",
+                )
+            }
+        }
+
+        /** 版本 2 → 3：新增暗存文字表 kept_messages，只建表不动旧成员数据。 */
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `kept_messages` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`sourceType` TEXT NOT NULL, `sourceName` TEXT NOT NULL, " +
+                        "`senderName` TEXT NOT NULL, `text` TEXT NOT NULL, " +
+                        "`createdAt` INTEGER NOT NULL, `keptAt` INTEGER NOT NULL)",
                 )
             }
         }

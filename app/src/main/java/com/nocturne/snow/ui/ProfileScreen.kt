@@ -143,6 +143,7 @@ fun SelfProfileScreen(
 fun ContactProfileScreen(
     store: MemberStore,
     contactId: Long,
+    members: List<Member> = emptyList(),
     onBack: () -> Unit,
     onGone: () -> Unit,
     onMessage: (Contact) -> Unit,
@@ -172,6 +173,8 @@ fun ContactProfileScreen(
         Box(Modifier.fillMaxSize().background(q.bg))
         return
     }
+    // 联系人还指向某位成员，但这位成员已经被请离：只保留历史，不提供编辑/删除
+    val departed = c.memberId != null && members.isNotEmpty() && members.none { it.id == c.memberId }
 
     Column(
         Modifier
@@ -197,7 +200,16 @@ fun ContactProfileScreen(
                 textAlign = TextAlign.Center,
                 modifier = Modifier.padding(horizontal = 32.dp, vertical = 6.dp),
             )
-            if (c.memberId != null) {
+            if (departed) {
+                QTag("已离开的成员", color = q.inkSoft)
+                Text(
+                    "TA 已经离开，消息发不出去了。",
+                    style = QType.small,
+                    color = q.inkFaint,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 32.dp).padding(top = 10.dp),
+                )
+            } else if (c.memberId != null) {
                 QTag("同住成员")
                 Text(
                     "TA 也是长夜听雪的一位成员，资料由 TA 自己维护。",
@@ -246,6 +258,11 @@ fun ContactProfileScreen(
                     { confirmDelete = true },
                     variant = BtnVariant.Outlined,
                     modifier = Modifier.fillMaxWidth(),
+                )
+            } else if (departed) {
+                InfoBanner(
+                    "TA 已经离开，消息发不出去了；历史对话仍然保留。",
+                    Modifier.fillMaxWidth(),
                 )
             } else {
                 InfoBanner(

@@ -214,6 +214,17 @@ fun GroupChatScreen(
     val messages by store.observeGroupMessages(groupId).collectAsStateWithLifecycle(initialValue = emptyList())
     val contacts by store.observeContacts().collectAsStateWithLifecycle(initialValue = emptyList())
     val contactMap = remember(contacts) { contacts.associateBy { it.id } }
+    // 群成员里联系人仍指向某位成员、但这位成员已经被请离：显示为「已离开」，发送仍不影响其他人
+    val vaultMembers by vault.members.collectAsStateWithLifecycle(initialValue = emptyList())
+    val departedIds = remember(members, vaultMembers) {
+        if (vaultMembers.isEmpty()) {
+            emptySet()
+        } else {
+            members.filter { it.memberId != null && vaultMembers.none { m -> m.id == it.memberId } }
+                .map { it.id }
+                .toSet()
+        }
+    }
     // 群事项投票：只观察这位成员自己的库，未定案数量直接来自真实投票数据
     val polls by store.observeGroupPolls(groupId).collectAsStateWithLifecycle(initialValue = emptyList())
     val openPollCount = polls.count { !it.poll.closed }
@@ -430,7 +441,7 @@ fun GroupChatScreen(
                             QTag("已封存 · 只读", modifier = Modifier.padding(top = 2.dp))
                         } else {
                             Text(
-                                "${members.size} 位成员 · 点这里管理",
+                                "${members.size + 1} 位成员 · 点这里管理",
                                 style = QType.small,
                                 color = q.inkFaint,
                             )
@@ -765,7 +776,12 @@ fun GroupChatScreen(
                 speakerSheet = false
             }
             members.forEach { contact ->
-                SpeakerRow(contact.name, contact.tint, "群成员", selected = speaker == contact.id) {
+                SpeakerRow(
+                    contact.name,
+                    contact.tint,
+                    if (contact.id in departedIds) "已离开的成员" else "群成员",
+                    selected = speaker == contact.id,
+                ) {
                     speakerId = contact.id
                     speakerSheet = false
                 }
@@ -780,9 +796,11 @@ fun GroupChatScreen(
         if (g != null) {
             GroupManageSheet(
                 vault = vault,
+                me = me,
                 group = g,
                 members = members,
                 contacts = contacts,
+                departedIds = departedIds,
                 onDismiss = { manage = false },
                 onClear = {
                     manage = false
@@ -909,9 +927,11 @@ private fun SpeakerRow(
 @Composable
 private fun GroupManageSheet(
     vault: Vault,
+    me: Member,
     group: Group,
     members: List<Contact>,
     contacts: List<Contact>,
+    departedIds: Set<Long>,
     onDismiss: () -> Unit,
     onClear: () -> Unit,
     onDelete: () -> Unit,
@@ -926,7 +946,7 @@ private fun GroupManageSheet(
     QSheet(
         onDismiss = onDismiss,
         title = "群管理",
-        subtitle = "${group.name} · ${members.size} 位成员",
+        subtitle = "${group.name} · ${members.size + 1} 位成员",
     ) {
         Label("群名")
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -955,15 +975,32 @@ private fun GroupManageSheet(
         SwatchRow(group.tint) { id ->
             vault.launch { runCatching { vault.updateGroupSynced(group.copy(tint = id)) } }
         }
-        Label("群成员 · ${members.size} 人")
+        Label("群成员 · ${members.size + 1} 人")
         if (isDefault) {
             InfoBanner(
                 "全员群包含所有成员，不能删除或手动移出成员",
                 Modifier.fillMaxWidth().padding(vertical = 6.dp),
             )
         }
+        // 群成员数包含自己：最上方固定一行当前成员，无移除按钮
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Avatar(me.name, me.tint, 32.dp)
+            Spacer(Modifier.width(12.dp))
+            Text(
+                me.name,
+                style = QType.sub,
+                color = q.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            QTag("我")
+        }
         if (members.isEmpty()) {
-            Text("群里暂时没有成员。", style = QType.small, color = q.inkFaint)
+            Text("群里暂时没有其他成员。", style = QType.small, color = q.inkFaint)
         }
         members.forEach { contact ->
             Row(
@@ -980,6 +1017,10 @@ private fun GroupManageSheet(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                if (contact.id in departedIds) {
+                    QTag("已离开", color = q.inkFaint)
+                    Spacer(Modifier.width(6.dp))
+                }
                 if (!isDefault) {
                     QIconButton(
                         QIcons.close,

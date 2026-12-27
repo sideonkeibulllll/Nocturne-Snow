@@ -8,6 +8,7 @@ import com.nocturne.snow.media.ImageStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -32,9 +33,10 @@ class Vault(context: Context) {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("system", Context.MODE_PRIVATE)
     private val systemDb = Room.databaseBuilder(app, SystemDatabase::class.java, "system.db")
-        .addMigrations(SystemDatabase.MIGRATION_1_2)
+        .addMigrations(SystemDatabase.MIGRATION_1_2, SystemDatabase.MIGRATION_2_3)
         .build()
     private val memberDao = systemDb.memberDao()
+    private val keptDao = systemDb.keptMessageDao()
 
     /** 应用级协程作用域：离开聊天页之后还要落草稿、关数据库，都用它。 */
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -88,11 +90,20 @@ class Vault(context: Context) {
     private fun dbName(id: Long) = "member_$id.db"
 
     private fun open(member: Member): MemberStore = synchronized(cache) {
-        cache[member.id]?.let { return it }
+        cache[member.id]?.let {
+            it.memberName = member.name
+            return it
+        }
         val db = Room.databaseBuilder(app, MemberDatabase::class.java, dbName(member.id))
             .addMigrations(*MemberDatabase.MIGRATIONS)
             .build()
-        val store = MemberStore(member.id, db, File(File(app.filesDir, "members/${member.id}"), "media"))
+        val store = MemberStore(
+            memberId = member.id,
+            db = db,
+            mediaDir = File(File(app.filesDir, "members/${member.id}"), "media"),
+            keepTexts = { items -> writeKeptTexts(items) },
+            memberName = member.name,
+        )
         cache[member.id] = store
         while (cache.size > 3) {
             val victim = cache.entries.firstOrNull { it.key != _active.value?.id } ?: break
@@ -100,6 +111,35 @@ class Vault(context: Context) {
             runCatching { victim.value.close() }
         }
         store
+    }
+
+    /* ------------------------------------------------------------------ 暗存的文字 */
+
+    /** 所有被暗存的纯文字（删除会话、清空记录、请离成员时留存），只读查看用。 */
+    fun observeKeptMessages(): Flow<List<KeptMessage>> = keptDao.observeAll()
+
+    /** 暗存文字的实时条数，设置页入口显示用。 */
+    fun observeKeptCount(): Flow<Int> = keptDao.observeCount()
+
+    suspend fun clearKeptMessages() {
+        keptDao.deleteAll()
+    }
+
+    private suspend fun writeKeptTexts(items: List<KeptText>) {
+        if (items.isEmpty()) return
+        val now = System.currentTimeMillis()
+        keptDao.insertAll(
+            items.map {
+                KeptMessage(
+                    sourceType = it.sourceType,
+                    sourceName = it.sourceName,
+                    senderName = it.senderName,
+                    text = it.text,
+                    createdAt = it.createdAt,
+                    keptAt = now,
+                )
+            },
+        )
     }
 
     private suspend fun activate(member: Member) {
@@ -164,6 +204,7 @@ class Vault(context: Context) {
         val existing = memberDao.byId(member.id) ?: member
         val merged = member.copy(passwordHash = existing.passwordHash, isAdmin = existing.isAdmin)
         memberDao.update(merged)
+        synchronized(cache) { cache[merged.id]?.memberName = merged.name }
         memberDao.all().forEach { m ->
             if (m.id == merged.id) return@forEach
             runCatching {
@@ -183,7 +224,8 @@ class Vault(context: Context) {
      *  - 不能请离自己，也不能请离最后一位成员；
      *  - 被请离的成员存在超过 7 天时，必须在当前世界的全员群里有已定案为「同意」的请离投票
      *    （[viaVote] = true 表示由该决议执行）；否则拒绝直接删除。
-     * TA 在其他人世界里的身影与对话一并清除。
+     * TA 自己的世界（通讯录、对话、图片与录音）会被删除，其中纯文字先暗存；
+     * 其他人世界里的联系人、对话与历史消息保留，之后给 TA 发消息会显示发送失败。
      */
     suspend fun deleteMemberResult(id: Long, viaVote: Boolean = false): DeleteMemberResult {
         val caller = _active.value ?: return DeleteMemberResult.NOT_ADMIN
@@ -199,17 +241,11 @@ class Vault(context: Context) {
             }.getOrDefault(false)
             if (!approved) return DeleteMemberResult.NEEDS_VOTE
         }
-        others.forEach { m ->
-            runCatching {
-                val store = open(m)
-                val contact = store.contactByMemberId(id) ?: return@runCatching
-                val media = store.conversationByContact(contact.id)?.let { store.mediaOf(it.id) } ?: emptyList()
-                // 删联系人时外键级联把 TA 从各群（含全员群）的 group_members 里移出
-                store.deleteContact(contact.id)
-                store.deleteMedia(media)
-                store.ensureDefaultGroup()
-            }.onFailure { Log.w(TAG, "remove member $id from world ${m.id} failed", it) }
-        }
+        // 删除前先打开 TA 自己的世界，把其中所有私聊与群聊的纯文字暗存；失败不影响删除主流程
+        runCatching {
+            val targetStore = open(target)
+            targetStore.keepAllTexts(target.name)
+        }.onFailure { Log.w(TAG, "keep texts of member $id failed", it) }
         synchronized(cache) { cache.remove(id)?.let { runCatching { it.close() } } }
         memberDao.delete(id)
         app.deleteDatabase(dbName(id))
@@ -323,12 +359,38 @@ class Vault(context: Context) {
 
     /* ------------------------------------------------------------------ 发送 */
 
+    /** 对方成员已经被请离：消息可以留在本地，但发不出去。 */
+    class ContactGoneException : Exception("TA 已经离开")
+
+    /** 这段私聊的对方是不是已经被请离的成员（memberId 指向已不存在的成员）。 */
+    private suspend fun isDepartedConversation(store: MemberStore, conversationId: Long): Boolean {
+        val conversation = store.conversation(conversationId) ?: return false
+        val contact = store.contact(conversation.contactId) ?: return false
+        val memberId = contact.memberId ?: return false
+        return memberDao.byId(memberId) == null
+    }
+
+    /** 供界面判断：给已离开的成员发消息失败时给出更准确的提示。 */
+    suspend fun isContactDeparted(conversationId: Long): Boolean = withContext(Dispatchers.IO) {
+        val store = _store.value ?: return@withContext false
+        isDepartedConversation(store, conversationId)
+    }
+
     suspend fun send(conversationId: Long, speakAs: Long?, content: Content): Result<Message> =
         withContext(Dispatchers.IO) {
             val store = _store.value ?: return@withContext Result.failure(IllegalStateException("没有醒着的成员"))
             runCatching {
                 val now = System.currentTimeMillis()
-                val message = store.insert(conversationId, speakAs, content, now, unread = false)
+                val departed = isDepartedConversation(store, conversationId)
+                val message = store.insert(
+                    conversationId = conversationId,
+                    senderContactId = speakAs,
+                    content = content,
+                    createdAt = now,
+                    unread = false,
+                    status = if (departed) Message.STATUS_FAILED else Message.STATUS_SENT,
+                )
+                if (departed) throw ContactGoneException()
                 mirror(store, message)
                 message
             }
@@ -336,6 +398,7 @@ class Vault(context: Context) {
 
     /**
      * 发送图片：先登记一条「发送中」，落盘成功后补全并镜像；失败则留下一条可重发的失败消息。
+     * 对方成员已被请离时只留下失败消息，不镜像、不成功返回。
      * @return true 表示图片已成功发出。
      */
     suspend fun sendImage(conversationId: Long, speakAs: Long?, uri: Uri): Boolean =
@@ -355,6 +418,10 @@ class Vault(context: Context) {
     private suspend fun finishImage(store: MemberStore, messageId: Long): Boolean {
         return try {
             val pending = store.message(messageId) ?: return false
+            if (isDepartedConversation(store, pending.conversationId)) {
+                store.markFailed(messageId)
+                return false
+            }
             val file = ImageStore.import(app, Uri.parse(pending.text))
             store.finalize(messageId, Content.Image(file), System.currentTimeMillis())
             val sent = store.message(messageId) ?: return false
@@ -602,7 +669,8 @@ class Vault(context: Context) {
                     val tStore = open(t)
                     val mirror = tStore.groupBySyncKey(group.syncKey) ?: return@runCatching
                     val mirrorMedia = tStore.groupMediaOf(mirror.id)
-                    tStore.deleteGroup(mirror.id)
+                    // 镜像群只是同一段群聊在另一位成员世界里的副本，暗存只留当前世界这一份
+                    tStore.deleteGroup(mirror.id, keepTexts = false)
                     tStore.deleteMedia(mirrorMedia)
                 }.onFailure { Log.w(TAG, "delete mirror group in world ${t.id} failed", it) }
             }

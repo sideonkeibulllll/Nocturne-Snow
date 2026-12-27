@@ -70,6 +70,10 @@ class MemberStore(
     val memberId: Long,
     private val db: MemberDatabase,
     val mediaDir: File,
+    /** 暗存回调：把删除/清空前的纯文字写进 system.db；失败不影响删除主流程。 */
+    private val keepTexts: suspend (List<KeptText>) -> Unit = {},
+    /** 当前成员自己的名字，用于暗存里「我」的发送人显示；改名时由 Vault 同步。 */
+    var memberName: String = "",
 ) : Closeable {
 
     private val contacts = db.contactDao()
@@ -401,15 +405,92 @@ class MemberStore(
 
     suspend fun mediaOf(conversationId: Long): List<String> = conversations.mediaOf(conversationId)
 
+    /* ------------------------------------------------------------------ 文字暗存 */
+
+    private fun selfLabel(): String = memberName.ifBlank { "我" }
+
+    private fun prefixedSource(worldLabel: String, name: String): String =
+        if (worldLabel.isBlank()) name else "$worldLabel · $name"
+
+    /** 收集一段私聊里的纯文字（TEXT）消息；图片/语音/表情与媒体文件不保存。 */
+    private suspend fun keptFromConversation(conversationId: Long, worldLabel: String = ""): List<KeptText> {
+        val conv = conversations.byId(conversationId) ?: return emptyList()
+        val contact = contacts.byId(conv.contactId)
+        val peerName = contact?.name ?: "已离开的成员"
+        val source = prefixedSource(worldLabel, peerName)
+        return messages.allOf(conversationId)
+            .filter { it.kind == Message.KIND_TEXT && it.text.isNotBlank() }
+            .map { m ->
+                KeptText(
+                    sourceType = KeptMessage.SOURCE_PRIVATE,
+                    sourceName = source,
+                    senderName = if (m.senderContactId == null) selfLabel() else contact?.name ?: "已离开的成员",
+                    text = m.text,
+                    createdAt = m.createdAt,
+                )
+            }
+    }
+
+    /** 收集一个群聊里的纯文字（TEXT）消息；发送人解析不出时退回消息里的名字快照。 */
+    private suspend fun keptFromGroup(groupId: Long, worldLabel: String = ""): List<KeptText> {
+        val group = groups.byId(groupId) ?: return emptyList()
+        val source = prefixedSource(worldLabel, group.name)
+        return groups.messagesOf(groupId)
+            .filter { it.kind == Message.KIND_TEXT && it.text.isNotBlank() }
+            .map { m ->
+                val sender = when (m.senderContactId) {
+                    null -> selfLabel()
+                    GroupMessage.EXTERNAL_SENDER -> m.senderName.ifBlank { "已离开的成员" }
+                    else -> contacts.byId(m.senderContactId)?.name
+                        ?: m.senderName.ifBlank { "已离开的成员" }
+                }
+                KeptText(
+                    sourceType = KeptMessage.SOURCE_GROUP,
+                    sourceName = source,
+                    senderName = sender,
+                    text = m.text,
+                    createdAt = m.createdAt,
+                )
+            }
+    }
+
+    private suspend fun keep(items: List<KeptText>) {
+        if (items.isEmpty()) return
+        runCatching { keepTexts(items) }
+    }
+
+    /**
+     * 把这位成员整个世界里的私聊与群聊纯文字收集暗存；请离成员前由 Vault 调用，
+     * [worldLabel] 是成员自己的名字，拼在来源名前便于辨认。
+     */
+    suspend fun keepAllTexts(worldLabel: String = memberName) {
+        val items = mutableListOf<KeptText>()
+        conversations.all().forEach { conv ->
+            items += keptFromConversation(conv.id, worldLabel)
+        }
+        groups.all().forEach { group ->
+            items += keptFromGroup(group.id, worldLabel)
+        }
+        keep(items)
+    }
+
     suspend fun clearMessages(conversationId: Long) {
-        db.withTransaction { messages.deleteOf(conversationId) }
+        keep(keptFromConversation(conversationId))
+        db.withTransaction {
+            messages.deleteOf(conversationId)
+            conversations.byId(conversationId)?.let { conversations.update(it.copy(lastText = "", lastAt = 0L, unread = 0)) }
+        }
     }
 
     suspend fun deleteConversation(conversationId: Long) {
+        keep(keptFromConversation(conversationId))
         db.withTransaction { conversations.delete(conversationId) }
     }
 
     suspend fun deleteContact(contactId: Long) {
+        conversations.byContactId(contactId)?.let { conv ->
+            keep(keptFromConversation(conv.id))
+        }
         db.withTransaction { contacts.delete(contactId) }
     }
 
@@ -1035,13 +1116,15 @@ class MemberStore(
     suspend fun groupMediaOf(groupId: Long): List<String> = groups.mediaOf(groupId)
 
     suspend fun clearGroupMessages(groupId: Long) {
+        keep(keptFromGroup(groupId))
         db.withTransaction {
             groups.deleteMessages(groupId)
             groups.byId(groupId)?.let { groups.update(it.copy(lastText = "", lastAt = 0L, unread = 0)) }
         }
     }
 
-    suspend fun deleteGroup(groupId: Long) {
+    suspend fun deleteGroup(groupId: Long, keepTexts: Boolean = true) {
+        if (keepTexts) keep(keptFromGroup(groupId))
         db.withTransaction { groups.delete(groupId) }
     }
 
