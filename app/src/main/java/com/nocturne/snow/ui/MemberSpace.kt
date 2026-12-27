@@ -69,6 +69,9 @@ fun MemberSpace(
     var lastChatId by remember { mutableStateOf<Long?>(null) }
     var groupChatId by rememberSaveable { mutableStateOf<Long?>(null) }
     var lastGroupId by remember { mutableStateOf<Long?>(null) }
+    var selfProfile by rememberSaveable { mutableStateOf(false) }
+    var contactProfileId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var lastContactProfileId by remember { mutableStateOf<Long?>(null) }
     var panel by remember { mutableStateOf(false) }
     var editor by remember { mutableStateOf<EditorRequest?>(null) }
     var saving by remember { mutableStateOf(false) }
@@ -83,6 +86,7 @@ fun MemberSpace(
     SideEffect {
         if (chatId != null) lastChatId = chatId
         if (groupChatId != null) lastGroupId = groupChatId
+        if (contactProfileId != null) lastContactProfileId = contactProfileId
     }
 
     val gateLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -136,6 +140,7 @@ fun MemberSpace(
                         member = member,
                         members = members,
                         onOpenPanel = { requestPanel() },
+                        onOpenProfile = { selfProfile = true },
                         onEditSelf = { editor = EditorRequest.EditMember(member) },
                         onNewMember = { editor = EditorRequest.NewMember },
                     )
@@ -160,6 +165,7 @@ fun MemberSpace(
                 store = store,
                 conversationId = id,
                 onBack = { chatId = null },
+                onOpenProfile = { contactProfileId = it },
             )
         }
     }
@@ -179,6 +185,64 @@ fun MemberSpace(
                 store = store,
                 groupId = gid,
                 onBack = { groupChatId = null },
+            )
+        }
+    }
+
+    // 自己的资料页：从「我」页资料卡滑入
+    AnimatedVisibility(
+        visible = selfProfile,
+        enter = slideInHorizontally(tween(380, easing = QEase.emphasized)) { it } + fadeIn(tween(200)),
+        exit = slideOutHorizontally(tween(220, easing = QEase.accel)) { it } + fadeOut(tween(160)),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        SelfProfileScreen(
+            member = member,
+            store = store,
+            onBack = { selfProfile = false },
+            onEdit = { editor = EditorRequest.EditMember(member) },
+            // 不直接切换：走与「我」页相同的 requestPanel()（锁屏验证 + 身份面板长按 + 雪幕）
+            onSwitchIdentity = { requestPanel() },
+        )
+    }
+
+    // 联系人资料页：从聊天页顶栏滑入，盖在聊天页之上
+    AnimatedVisibility(
+        visible = contactProfileId != null,
+        enter = slideInHorizontally(tween(380, easing = QEase.emphasized)) { it } + fadeIn(tween(200)),
+        exit = slideOutHorizontally(tween(220, easing = QEase.accel)) { it } + fadeOut(tween(160)),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        val cid = contactProfileId ?: lastContactProfileId
+        if (cid != null) {
+            ContactProfileScreen(
+                store = store,
+                contactId = cid,
+                onBack = { contactProfileId = null },
+                onGone = { contactProfileId = null },
+                onMessage = { contact ->
+                    contactProfileId = null
+                    vault.launch {
+                        val id = runCatching { store.conversationWith(contact.id) }.getOrNull()
+                        withContext(Dispatchers.Main) {
+                            if (id != null && id > 0) chatId = id
+                        }
+                    }
+                },
+                onEdit = { contact -> editor = EditorRequest.EditContact(contact) },
+                onDelete = { contact ->
+                    vault.launch {
+                        val conv = store.conversationByContact(contact.id)
+                        val media = conv?.let { store.mediaOf(it.id) } ?: emptyList()
+                        store.deleteContact(contact.id)
+                        store.deleteMedia(media)
+                        withContext(Dispatchers.Main) {
+                            contactProfileId = null
+                            chatId = null
+                            toast("联系人「${contact.name}」已删除")
+                        }
+                    }
+                },
             )
         }
     }

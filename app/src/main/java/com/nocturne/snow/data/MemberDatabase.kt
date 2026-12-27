@@ -184,10 +184,26 @@ data class GroupRow(
     val memberCount: Int,
 )
 
+/** 自己资料页的真实统计：当前成员世界里的非空会话数、消息总数、联系人数量。 */
+data class MemberStats(
+    val conversations: Int = 0,
+    val messages: Int = 0,
+    val contacts: Int = 0,
+)
+
+/** 与某位联系人的会话统计：消息条数与最近一条消息时间（没有消息时 lastAt 为 null）。 */
+data class ContactStats(
+    val messages: Int = 0,
+    val lastAt: Long? = null,
+)
+
 @Dao
 interface ContactDao {
     @Query("SELECT * FROM contacts ORDER BY (memberId IS NULL), createdAt, id")
     fun observeAll(): Flow<List<Contact>>
+
+    @Query("SELECT COUNT(*) FROM contacts")
+    fun observeCount(): Flow<Int>
 
     @Query("SELECT * FROM contacts WHERE id = :id")
     suspend fun byId(id: Long): Contact?
@@ -250,6 +266,18 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY createdAt, id")
     fun observe(conversationId: Long): Flow<List<Message>>
 
+    @Query("SELECT COUNT(*) FROM messages")
+    fun observeTotalCount(): Flow<Int>
+
+    @Query("SELECT COUNT(DISTINCT conversationId) FROM messages")
+    fun observeNonEmptyConversationCount(): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM messages WHERE conversationId = :conversationId")
+    suspend fun countOf(conversationId: Long): Int
+
+    @Query("SELECT MAX(createdAt) FROM messages WHERE conversationId = :conversationId")
+    suspend fun latestAt(conversationId: Long): Long?
+
     @Query("SELECT * FROM messages WHERE id = :id")
     suspend fun byId(id: Long): Message?
 
@@ -279,6 +307,12 @@ interface GroupDao {
 
     @Query("SELECT * FROM groups ORDER BY id")
     suspend fun all(): List<Group>
+
+    @Query("SELECT COUNT(*) FROM group_messages")
+    fun observeTotalMessageCount(): Flow<Int>
+
+    @Query("SELECT COUNT(DISTINCT groupId) FROM group_messages")
+    fun observeNonEmptyGroupCount(): Flow<Int>
 
     @Insert
     suspend fun insert(group: Group): Long

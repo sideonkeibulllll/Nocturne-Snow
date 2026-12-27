@@ -2,6 +2,7 @@ package com.nocturne.snow.data
 
 import androidx.room.withTransaction
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -32,6 +33,30 @@ class MemberStore(
     suspend fun contact(id: Long): Contact? = contacts.byId(id)
     suspend fun conversation(id: Long): Conversation? = conversations.byId(id)
     suspend fun unreadTotal(): Int = conversations.unreadTotal()
+
+    /** 自己资料页的真实统计：只查这位成员自己的库，私聊与群聊都算在当前成员的世界里。 */
+    fun observeStats(): Flow<MemberStats> = combine(
+        messages.observeNonEmptyConversationCount(),
+        groups.observeNonEmptyGroupCount(),
+        messages.observeTotalCount(),
+        groups.observeTotalMessageCount(),
+        contacts.observeCount(),
+    ) { privateConv, groupConv, privateMsg, groupMsg, contactCount ->
+        MemberStats(
+            conversations = privateConv + groupConv,
+            messages = privateMsg + groupMsg,
+            contacts = contactCount,
+        )
+    }
+
+    /** 与某位联系人的会话统计：消息条数与最近一条消息时间。 */
+    suspend fun contactStats(contactId: Long): ContactStats {
+        val conversation = conversations.byContactId(contactId) ?: return ContactStats()
+        return ContactStats(
+            messages = messages.countOf(conversation.id),
+            lastAt = messages.latestAt(conversation.id),
+        )
+    }
 
     /** 成员之间自动互为好友：确保通讯录里有这位成员，且资料保持同步。 */
     private suspend fun touchContact(member: Member) {

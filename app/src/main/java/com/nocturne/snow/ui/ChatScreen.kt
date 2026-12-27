@@ -105,6 +105,7 @@ fun ChatScreen(
     store: MemberStore,
     conversationId: Long,
     onBack: () -> Unit,
+    onOpenProfile: (Long) -> Unit,
 ) {
     val q = LocalQ.current
     val scope = rememberCoroutineScope()
@@ -234,11 +235,12 @@ fun ChatScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 QIconButton(QIcons.arrowLeft, onBack, contentDescription = "返回")
+                // 点头像与名字进入联系人资料页；清空 / 删除对话仍在右侧「更多」菜单里
                 Row(
                     Modifier
                         .weight(1f)
                         .clip(CircleShape)
-                        .clickable { menu = true }
+                        .clickable { row?.conversation?.contactId?.let(onOpenProfile) }
                         .padding(end = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),

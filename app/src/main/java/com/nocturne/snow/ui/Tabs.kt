@@ -482,6 +482,7 @@ fun SelfTab(
     member: Member,
     members: List<Member>,
     onOpenPanel: () -> Unit,
+    onOpenProfile: () -> Unit,
     onEditSelf: () -> Unit,
     onNewMember: () -> Unit,
 ) {
@@ -503,13 +504,21 @@ fun SelfTab(
         }
 
         Panel(Modifier.padding(horizontal = 20.dp), padding = 20.dp) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            // 点头像 + 名字这一块进入自己的资料页
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable(onClick = onOpenProfile),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Avatar(member.name, member.tint, 56.dp)
                 Spacer(Modifier.width(16.dp))
                 Column(Modifier.weight(1f)) {
                     Text(member.name, style = QType.h2, color = q.ink, maxLines = 1)
                     Text(member.bio.ifBlank { "还没有介绍" }, style = QType.small, color = q.inkSoft, maxLines = 2)
                 }
+                Icon(QIcons.chevronRight, contentDescription = "查看我的资料", tint = q.inkFaint, modifier = Modifier.size(18.dp))
             }
             Row(Modifier.padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 QButton(
