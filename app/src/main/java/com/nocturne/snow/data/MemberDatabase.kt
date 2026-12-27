@@ -77,10 +77,10 @@ data class Message(
     val conversationId: Long,
     /** null 表示是「我」发的；否则是对话里的那位联系人发的。 */
     val senderContactId: Long?,
-    /** TEXT / IMAGE / VOICE */
+    /** TEXT / IMAGE / VOICE / STICKER */
     val kind: String,
     val text: String = "",
-    /** 媒体文件名（相对这位成员的媒体目录）。 */
+    /** 媒体文件名（相对这位成员的媒体目录；自定义表情是 `stickers/<文件名>`）。 */
     val media: String? = null,
     val durationMs: Int = 0,
     val createdAt: Long,
@@ -93,6 +93,7 @@ data class Message(
         const val KIND_TEXT = "TEXT"
         const val KIND_IMAGE = "IMAGE"
         const val KIND_VOICE = "VOICE"
+        const val KIND_STICKER = "STICKER"
 
         const val STATUS_SENDING = "SENDING"
         const val STATUS_SENT = "SENT"
@@ -167,7 +168,7 @@ data class GroupMessage(
     val groupId: Long,
     /** null 表示是「我」发的；否则是群内某位联系人发的。 */
     val senderContactId: Long?,
-    /** TEXT / IMAGE / VOICE */
+    /** TEXT / IMAGE / VOICE / STICKER */
     val kind: String,
     val text: String = "",
     val media: String? = null,
@@ -349,6 +350,20 @@ data class PollRow(
     val voteId: Long?,
     val voterContactId: Long?,
     val voteCreatedAt: Long?,
+)
+
+/* ----------------------------------------------------------------------------
+ * 自定义表情：只属于当前成员自己的世界，图片放在 members/<id>/media/stickers/ 下，
+ * 不写 system.db、不跨成员共享；删会话/清空聊天不会删掉仍登记在表情表里的图片
+ * ------------------------------------------------------------------------- */
+
+@Entity(tableName = "stickers")
+data class Sticker(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    /** 文件名（相对这位成员媒体目录下的 stickers/ 子目录）。 */
+    val file: String,
+    val name: String = "",
+    val createdAt: Long = 0L,
 )
 
 /** 自己资料页的真实统计：当前成员世界里的非空会话数、消息总数、联系人数量。 */
@@ -633,14 +648,30 @@ interface PollDao {
     suspend fun deleteVoterVotes(pollId: Long, voterContactId: Long?)
 }
 
+@Dao
+interface StickerDao {
+    @Query("SELECT * FROM stickers ORDER BY createdAt DESC, id DESC")
+    fun observeAll(): Flow<List<Sticker>>
+
+    @Query("SELECT * FROM stickers ORDER BY createdAt DESC, id DESC")
+    suspend fun all(): List<Sticker>
+
+    @Insert
+    suspend fun insert(sticker: Sticker): Long
+
+    @Query("DELETE FROM stickers WHERE id = :id")
+    suspend fun delete(id: Long)
+}
+
 @Database(
     entities = [
         Contact::class, Conversation::class, Message::class,
         Group::class, GroupMember::class, GroupMessage::class,
         ArchivedConversation::class, ArchivedGroup::class,
         Poll::class, PollOption::class, PollVote::class,
+        Sticker::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 abstract class MemberDatabase : RoomDatabase() {
@@ -649,6 +680,7 @@ abstract class MemberDatabase : RoomDatabase() {
     abstract fun messageDao(): MessageDao
     abstract fun groupDao(): GroupDao
     abstract fun pollDao(): PollDao
+    abstract fun stickerDao(): StickerDao
 
     companion object {
         /** 版本 1 → 2：新增群聊三张表，只建表不动旧数据。 */
@@ -736,7 +768,18 @@ abstract class MemberDatabase : RoomDatabase() {
             }
         }
 
-        val MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+        /** 版本 4 → 5：新增自定义表情一张小表，只建表不动旧数据。 */
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `stickers` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`file` TEXT NOT NULL, `name` TEXT NOT NULL, `createdAt` INTEGER NOT NULL)",
+                )
+            }
+        }
+
+        val MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
     }
 }
 
@@ -746,10 +789,29 @@ sealed class Content {
     data class Image(val file: File) : Content()
     data class Voice(val file: File, val durationMs: Int) : Content()
 
+    /**
+     * 表情：内置表情只带 [builtinId]（落库为 `text = "builtin:<id>"`、`media = null`）；
+     * 自定义表情带 [file]（成员媒体目录 stickers/ 下的图片，落库为 `media = "stickers/<文件名>"`、`text = ""`）。
+     */
+    data class Sticker(val builtinId: String? = null, val file: File? = null) : Content()
+
     /** 会话列表里的预览文案。 */
     fun preview(): String = when (this) {
         is Text -> text
         is Image -> "[图片]"
         is Voice -> "[语音] ${(durationMs + 999) / 1000}″"
+        is Sticker -> "[表情]"
+    }
+
+    companion object {
+        const val STICKER_BUILTIN_PREFIX = "builtin:"
+
+        fun builtinStickerText(id: String): String = STICKER_BUILTIN_PREFIX + id
+
+        /** 从表情消息的 text 里取回内置表情 id；不是内置表情时返回 null。 */
+        fun builtinStickerId(text: String): String? {
+            if (!text.startsWith(STICKER_BUILTIN_PREFIX)) return null
+            return text.removePrefix(STICKER_BUILTIN_PREFIX).ifEmpty { null }
+        }
     }
 }

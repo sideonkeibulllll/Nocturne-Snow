@@ -11,7 +11,12 @@ import kotlinx.coroutines.launch
 import java.io.File
 
 /** 每个聊天页一个：同一时间只播一条语音，播完或切走就停。 */
-class VoicePlayer(private val context: Context, private val scope: CoroutineScope) {
+class VoicePlayer(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    /** 播放中途出错时回调（在构造它的主线程上），界面据此提示。 */
+    private val onError: () -> Unit = {},
+) {
 
     private var player: MediaPlayer? = null
     private var ticker: Job? = null
@@ -31,20 +36,22 @@ class VoicePlayer(private val context: Context, private val scope: CoroutineScop
         val next = MediaPlayer()
         try {
             next.setDataSource(file.absolutePath)
-            next.setOnCompletionListener { stop() }
+            next.setOnCompletionListener { if (player === next) stop() }
             next.setOnErrorListener { _, _, _ ->
-                stop()
+                if (player === next) stop()
+                onError()
                 true
             }
             next.prepare()
             next.start()
         } catch (e: Exception) {
-            next.release()
+            runCatching { next.release() }
             playingId.value = null
             throw IllegalStateException("这条语音放不出来", e)
         }
         player = next
         playingId.value = messageId
+        progress.value = 0f
         ticker = scope.launch {
             while (isActive && player === next) {
                 val total = runCatching { next.duration }.getOrDefault(0)

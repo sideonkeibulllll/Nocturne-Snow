@@ -59,6 +59,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -69,6 +72,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -82,6 +87,7 @@ import com.nocturne.snow.data.Content
 import com.nocturne.snow.data.Member
 import com.nocturne.snow.data.MemberStore
 import com.nocturne.snow.data.Message
+import com.nocturne.snow.data.Sticker
 import com.nocturne.snow.data.Vault
 import com.nocturne.snow.media.VoicePlayer
 import com.nocturne.snow.media.VoiceRecorder
@@ -128,17 +134,25 @@ fun ChatScreen(
     var text by rememberSaveable { mutableStateOf("") }
     var speakAsOther by rememberSaveable { mutableStateOf(false) }
     var voiceMode by rememberSaveable { mutableStateOf(false) }
+    var stickerOpen by remember { mutableStateOf(false) }
     var holding by remember { mutableStateOf(false) }
     var cancelArmed by remember { mutableStateOf(false) }
     var viewer by remember { mutableStateOf<File?>(null) }
     var menu by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf<String?>(null) }
+    var deleteSticker by remember { mutableStateOf<Sticker?>(null) }
     var pollsOpen by remember(conversationId) { mutableStateOf(false) }
 
-    val player = remember { VoicePlayer(context, scope) }
+    val stickers by store.observeStickers().collectAsStateWithLifecycle(initialValue = emptyList())
+
+    val player = remember { VoicePlayer(context, scope) { toast("这条语音放不出来") } }
     val recorder = remember { VoiceRecorder(context, scope) }
     val level by recorder.level.collectAsStateWithLifecycle()
     val elapsed by recorder.elapsedMs.collectAsStateWithLifecycle()
+
+    val focusRequester = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
 
     val contactId = row?.conversation?.contactId
     val speaker = if (speakAsOther) contactId else null
@@ -170,12 +184,20 @@ fun ChatScreen(
 
     BackHandler(enabled = viewer != null) { viewer = null }
     BackHandler { onBack() }
+    // 表情面板打开时，返回键先关面板
+    BackHandler(enabled = stickerOpen) { stickerOpen = false }
 
     fun hasMic() =
         ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
     val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) voiceMode = true else toast("没有拿到麦克风权限，暂时发不了语音")
+        if (granted) {
+            voiceMode = true
+            toast("麦克风权限已开启，按住说话")
+        } else {
+            voiceMode = false
+            toast("没有拿到麦克风权限，暂时发不了语音")
+        }
     }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
@@ -184,6 +206,27 @@ fun ChatScreen(
                 val ok = vault.sendImage(conversationId, speakerState.value, uri)
                 if (!ok) toast("这张图片没有发出去，点气泡上的「重发」再试一次")
             }
+        }
+    }
+
+    val stickerPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val ok = vault.addSticker(uri)
+                toast(if (ok) "已添加到我的表情" else "这张图没能加进表情，换一张试试")
+            }
+        }
+    }
+
+    fun sendSticker(builtinId: String? = null, file: File? = null) {
+        if (builtinId == null && (file == null || !file.exists())) {
+            toast("这张表情的图片找不到了")
+            return
+        }
+        val asContact = speakerState.value
+        scope.launch {
+            val result = vault.send(conversationId, asContact, Content.Sticker(builtinId = builtinId, file = file))
+            if (result.isFailure) toast("表情没有发出去，再试一次")
         }
     }
 
@@ -212,7 +255,7 @@ fun ChatScreen(
             recorder.stop()
         }
         if (result == null) {
-            if (!cancel) toast("说话时间太短，这段没有留下")
+            if (!cancel) toast("太短了")
             return
         }
         val asContact = speakerState.value
@@ -345,6 +388,7 @@ fun ChatScreen(
                                 row = row,
                                 store = store,
                                 player = player,
+                                stickerTick = stickers,
                                 canRetry = !readOnly,
                                 onRetry = {
                                     scope.launch {
@@ -388,7 +432,7 @@ fun ChatScreen(
                         Text("正在替 ${row?.cName ?: "TA"} 说话", style = QType.small, color = q.onContainer)
                     }
                 }
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     // 说话的人：我 ↔ TA
                     Box(
                         Modifier
@@ -434,6 +478,12 @@ fun ChatScreen(
                                     awaitEachGesture {
                                         val down = awaitFirstDown()
                                         cancelArmed = false
+                                        if (!hasMic()) {
+                                            // 首次按住还没授予录音权限：先请求权限，不开始录音
+                                            holding = false
+                                            micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                            return@awaitEachGesture
+                                        }
                                         holding = true
                                         if (!recorder.start()) {
                                             holding = false
@@ -452,21 +502,37 @@ fun ChatScreen(
                                 },
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text(
-                                when {
-                                    cancelArmed -> "松开手指，取消这段语音"
-                                    holding -> "松开发送"
-                                    else -> "按住 说话"
-                                },
-                                style = QType.sub,
-                                color = if (cancelArmed) q.error else q.ink,
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (holding) {
+                                    Icon(
+                                        if (cancelArmed) QIcons.close else QIcons.arrowUp,
+                                        contentDescription = null,
+                                        tint = if (cancelArmed) q.error else q.inkSoft,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
+                                Text(
+                                    when {
+                                        cancelArmed -> "松开手指，取消这段语音"
+                                        holding -> "松开发送"
+                                        else -> "按住 说话"
+                                    },
+                                    style = QType.sub,
+                                    color = if (cancelArmed) q.error else q.ink,
+                                )
+                            }
                         }
                     } else {
                         QField(
                             value = text,
                             onValueChange = { text = it },
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .focusRequester(focusRequester)
+                                .onFocusChanged { if (it.isFocused && stickerOpen) stickerOpen = false },
                             placeholder = if (speakAsOther) "以 ${row?.cName ?: "TA"} 的身份说话…" else "说点什么…",
                             leading = {
                                 QIconButton(
@@ -495,15 +561,45 @@ fun ChatScreen(
                         )
                     }
 
+                    // 表情面板：在键盘与表情面板之间切换（打开面板时收起键盘）
+                    QIconButton(
+                        if (stickerOpen) QIcons.message else QIcons.sticker,
+                        {
+                            if (stickerOpen) {
+                                stickerOpen = false
+                                scope.launch {
+                                    delay(80)
+                                    runCatching { focusRequester.requestFocus() }
+                                    keyboard?.show()
+                                }
+                            } else {
+                                focusManager.clearFocus()
+                                keyboard?.hide()
+                                voiceMode = false
+                                stickerOpen = true
+                            }
+                        },
+                        contentDescription = if (stickerOpen) "切换到键盘" else "表情面板",
+                        tint = if (stickerOpen) q.primary else q.inkSoft,
+                        size = 40.dp,
+                        iconSize = 20.dp,
+                    )
+
                     QIconButton(
                         if (voiceMode) QIcons.message else QIcons.volume,
                         {
                             if (voiceMode) {
                                 voiceMode = false
-                            } else if (hasMic()) {
-                                voiceMode = true
+                                scope.launch {
+                                    delay(80)
+                                    runCatching { focusRequester.requestFocus() }
+                                    keyboard?.show()
+                                }
                             } else {
-                                micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                stickerOpen = false
+                                focusManager.clearFocus()
+                                keyboard?.hide()
+                                voiceMode = true
                             }
                         },
                         contentDescription = if (voiceMode) "切换到键盘" else "切换到语音",
@@ -526,6 +622,19 @@ fun ChatScreen(
                             Icon(QIcons.send, contentDescription = "发送", tint = q.onPrimary, modifier = Modifier.size(20.dp))
                         }
                     }
+                }
+                if (stickerOpen) {
+                    Spacer(Modifier.height(8.dp))
+                    StickerPanel(
+                        store = store,
+                        stickers = stickers,
+                        onSendBuiltin = { sendSticker(builtinId = it.id) },
+                        onSendCustom = { sendSticker(file = store.stickerFile(it.file)) },
+                        onAdd = {
+                            stickerPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        },
+                        onDelete = { deleteSticker = it },
+                    )
                 }
             }
         }
@@ -607,6 +716,21 @@ fun ChatScreen(
             onDismiss = { confirm = null },
         )
     }
+
+    deleteSticker?.let { target ->
+        ConfirmDialog(
+            title = "删除这个表情？",
+            body = "只会删掉这张表情图片；历史消息里用到它的地方会显示为占位，不会崩溃。",
+            confirmText = "删除",
+            onConfirm = {
+                scope.launch {
+                    store.deleteSticker(target.id)
+                    toast("已删除这个表情")
+                }
+            },
+            onDismiss = { deleteSticker = null },
+        )
+    }
 }
 
 /* ----------------------------------------------------------------------------
@@ -640,6 +764,7 @@ private fun MessageBubble(
     row: com.nocturne.snow.data.ConversationRow?,
     store: MemberStore,
     player: VoicePlayer,
+    stickerTick: Any? = null,
     canRetry: Boolean = true,
     onRetry: () -> Unit,
     onOpenImage: (File) -> Unit,
@@ -649,6 +774,7 @@ private fun MessageBubble(
     val fromMe = message.fromMe
     val bubbleColor = if (fromMe) q.primary else q.surfaceLow
     val textColor = if (fromMe) q.onPrimary else q.ink
+    val isSticker = message.kind == Message.KIND_STICKER
     val shape = RoundedCornerShape(
         topStart = if (fromMe) 18.dp else 4.dp,
         topEnd = if (fromMe) 4.dp else 18.dp,
@@ -669,13 +795,27 @@ private fun MessageBubble(
             Column(
                 Modifier
                     .widthIn(max = 272.dp)
-                    .clip(shape)
-                    .background(bubbleColor)
-                    .then(if (!fromMe) Modifier.border(1.dp, q.lineSoft, shape) else Modifier),
+                    .then(
+                        if (isSticker) {
+                            // 表情消息不套气泡底色，直接按发送方靠左 / 靠右摆放
+                            Modifier
+                        } else {
+                            Modifier
+                                .clip(shape)
+                                .background(bubbleColor)
+                                .then(if (!fromMe) Modifier.border(1.dp, q.lineSoft, shape) else Modifier)
+                        },
+                    ),
             ) {
                 when (message.kind) {
                     Message.KIND_IMAGE -> ImageBody(message, store, fromMe, canRetry, onRetry, onOpenImage)
                     Message.KIND_VOICE -> VoiceBody(message, store, player, onPlayError)
+                    Message.KIND_STICKER -> StickerBubbleArt(
+                        text = message.text,
+                        media = message.media,
+                        store = store,
+                        tick = stickerTick,
+                    )
                     else -> Text(
                         message.text,
                         style = QType.body,
@@ -761,13 +901,37 @@ private fun ImageBody(
 
 @Composable
 private fun VoiceBody(message: Message, store: MemberStore, player: VoicePlayer, onPlayError: () -> Unit) {
+    VoiceContent(
+        messageId = message.id,
+        durationMs = message.durationMs,
+        media = message.media,
+        store = store,
+        player = player,
+        fromMe = message.fromMe,
+        onPlayError = onPlayError,
+    )
+}
+
+/**
+ * 私聊与群聊共用的语音条：点击播放 / 暂停（同一时刻只播一条），
+ * 播放中波形按进度着色，并显示总时长与已播进度。
+ */
+@Composable
+internal fun VoiceContent(
+    messageId: Long,
+    durationMs: Int,
+    media: String?,
+    store: MemberStore,
+    player: VoicePlayer,
+    fromMe: Boolean,
+    onPlayError: () -> Unit,
+) {
     val q = LocalQ.current
-    val fromMe = message.fromMe
     val playingId by player.playingId.collectAsStateWithLifecycle()
     val progress by player.progress.collectAsStateWithLifecycle()
-    val playing = playingId == message.id
-    val seconds = VoicePlayer.seconds(message.durationMs)
-    val file = message.media?.let { store.mediaFile(it) }
+    val playing = playingId == messageId
+    val seconds = VoicePlayer.seconds(durationMs).coerceAtLeast(1)
+    val file = media?.let { store.mediaFile(it) }
     Row(
         Modifier
             .clickable {
@@ -775,7 +939,7 @@ private fun VoiceBody(message: Message, store: MemberStore, player: VoicePlayer,
                     onPlayError()
                 } else {
                     try {
-                        player.toggle(message.id, file)
+                        player.toggle(messageId, file)
                     } catch (e: IllegalStateException) {
                         onPlayError()
                     }
@@ -789,22 +953,24 @@ private fun VoiceBody(message: Message, store: MemberStore, player: VoicePlayer,
         val accent = if (fromMe) q.onPrimary else q.primary
         val dim = if (fromMe) q.onPrimary.copy(alpha = 0.45f) else q.inkFaint
         Icon(
-            if (playing) QIcons.volume else QIcons.play,
-            contentDescription = if (playing) "停止播放" else "播放语音",
+            if (playing) QIcons.pause else QIcons.play,
+            contentDescription = if (playing) "暂停语音" else "播放语音",
             tint = accent,
             modifier = Modifier.size(20.dp),
         )
         VoiceBars(
             count = seconds.coerceIn(3, 16),
-            seed = message.id,
+            seed = messageId,
             played = if (playing) progress else null,
             color = accent,
             dim = dim,
         )
+        val playedSeconds = (progress * seconds).toInt().coerceIn(0, seconds)
         Text(
-            "${seconds}″",
+            if (playing) "${playedSeconds}″ / ${seconds}″" else "${seconds}″",
             style = QType.mono.copy(fontSize = 12.sp, fontFeatureSettings = "tnum"),
             color = if (fromMe) q.onPrimary.copy(alpha = 0.8f) else q.inkSoft,
+            maxLines = 1,
         )
     }
 }
@@ -819,7 +985,7 @@ internal fun VoiceBars(count: Int, seed: Long, played: Float?, color: Color, dim
             val barHeight = (7 + step * 3).dp.toPx()
             val left = index * (barWidth + gap)
             val top = (size.height - barHeight) / 2f
-            val lit = played == null || (index.toFloat() / count) < played
+            val lit = played == null || (index.toFloat() / count) <= played
             drawRoundRect(
                 color = if (lit) color else dim,
                 topLeft = Offset(left, top),
@@ -839,29 +1005,67 @@ internal fun RecordingBubble(level: Float, elapsedMs: Int, cancel: Boolean) {
             .padding(horizontal = 40.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
+        val tint = if (cancel) q.error else q.bg
         Box(
-            Modifier.size(112.dp).clip(RoundedCornerShape(22.dp)).background(q.ink),
+            Modifier
+                .size(132.dp)
+                .clip(RoundedCornerShape(26.dp))
+                .background(if (cancel) q.errorContainer else q.ink)
+                .border(1.5.dp, if (cancel) q.error else Color.Transparent, RoundedCornerShape(26.dp)),
             contentAlignment = Alignment.Center,
         ) {
             Canvas(Modifier.fillMaxSize()) {
                 drawCircle(
-                    color = q.bg.copy(alpha = if (cancel) 0.5f else 0.35f),
-                    radius = (30f + level * 18f).dp.toPx(),
+                    color = tint.copy(alpha = if (cancel) 0.12f else 0.26f),
+                    radius = (30f + level * 20f).dp.toPx(),
                 )
             }
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    "%02d″".format(elapsedMs / 1000),
+                    style = QType.mono.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum"),
+                    color = tint,
+                )
+                // 实时电平波形：随麦克风音量与时间起伏
+                Canvas(Modifier.size(width = 56.dp, height = 16.dp)) {
+                    val bars = 9
+                    val barWidth = 2.5.dp.toPx()
+                    val gap = 2.5.dp.toPx()
+                    val phase = elapsedMs / 70f
+                    repeat(bars) { index ->
+                        val wave = ((kotlin.math.sin((phase + index * 1.35f).toDouble()) + 1.0) / 2.0).toFloat()
+                        val barHeight = (2f + level * (4f + 10f * wave)).dp.toPx().coerceAtMost(size.height)
+                        drawRoundRect(
+                            color = tint,
+                            topLeft = Offset(index * (barWidth + gap), (size.height - barHeight) / 2f),
+                            size = Size(barWidth, barHeight),
+                            cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f),
+                        )
+                    }
+                }
+            }
+        }
+        Row(
+            Modifier.padding(top = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                if (cancel) QIcons.close else QIcons.arrowUp,
+                contentDescription = null,
+                tint = if (cancel) q.error else q.inkFaint,
+                modifier = Modifier.size(14.dp),
+            )
             Text(
-                "%02d″".format(elapsedMs / 1000),
-                style = QType.mono.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum"),
-                color = q.bg,
+                if (cancel) "松开手指，取消这段语音" else "松开发送 · 上滑取消",
+                style = QType.small,
+                color = if (cancel) q.error else q.inkSoft,
+                textAlign = TextAlign.Center,
             )
         }
-        Text(
-            if (cancel) "松开手指，取消这段语音" else "松开发送 · 手指上滑取消",
-            style = QType.small,
-            color = if (cancel) q.error else q.inkSoft,
-            modifier = Modifier.padding(top = 12.dp),
-            textAlign = TextAlign.Center,
-        )
     }
 }
 

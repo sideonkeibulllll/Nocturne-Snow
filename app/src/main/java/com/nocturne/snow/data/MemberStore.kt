@@ -25,6 +25,7 @@ class MemberStore(
     private val messages = db.messageDao()
     private val groups = db.groupDao()
     private val polls = db.pollDao()
+    private val stickers = db.stickerDao()
 
     fun observeContacts(): Flow<List<Contact>> = contacts.observeAll()
     fun observeConversations(): Flow<List<ConversationRow>> = conversations.observeAll()
@@ -152,23 +153,15 @@ class MemberStore(
     ): Message {
         var insertedId = 0L
         db.withTransaction {
-            val mediaName = when (content) {
-                is Content.Image -> houseFile(content.file, "jpg")
-                is Content.Voice -> houseFile(content.file, "m4a")
-                is Content.Text -> null
-            }
+            val mediaName = mediaNameOf(content)
             insertedId = messages.insert(
                 Message(
                     conversationId = conversationId,
                     senderContactId = senderContactId,
-                    kind = when (content) {
-                        is Content.Text -> Message.KIND_TEXT
-                        is Content.Image -> Message.KIND_IMAGE
-                        is Content.Voice -> Message.KIND_VOICE
-                    },
-                    text = (content as? Content.Text)?.text ?: "",
+                    kind = kindOf(content),
+                    text = textOf(content),
                     media = mediaName,
-                    durationMs = (content as? Content.Voice)?.durationMs ?: 0,
+                    durationMs = durationOf(content),
                     createdAt = createdAt,
                     status = status,
                 ),
@@ -219,25 +212,57 @@ class MemberStore(
         return name
     }
 
+    /**
+     * 把表情图片放进这位成员的 `media/stickers/` 子目录，返回相对媒体目录的路径。
+     * 已经在 stickers/ 里的图片（发送自定义表情时）直接沿用，不再复制。
+     */
+    private fun houseSticker(source: File): String {
+        val dir = stickersDir()
+        if (source.parentFile?.absolutePath == dir.absolutePath) return stickerMediaPath(source.name)
+        dir.mkdirs()
+        val ext = source.extension.ifEmpty { "jpg" }
+        val name = "${UUID.randomUUID()}.$ext"
+        val target = File(dir, name)
+        if (!source.renameTo(target)) {
+            source.copyTo(target, overwrite = true)
+            source.delete()
+        }
+        return stickerMediaPath(name)
+    }
+
+    private fun mediaNameOf(content: Content): String? = when (content) {
+        is Content.Image -> houseFile(content.file, "jpg")
+        is Content.Voice -> houseFile(content.file, "m4a")
+        is Content.Sticker -> content.file?.let { houseSticker(it) }
+        is Content.Text -> null
+    }
+
+    private fun kindOf(content: Content): String = when (content) {
+        is Content.Text -> Message.KIND_TEXT
+        is Content.Image -> Message.KIND_IMAGE
+        is Content.Voice -> Message.KIND_VOICE
+        is Content.Sticker -> Message.KIND_STICKER
+    }
+
+    private fun textOf(content: Content): String = when (content) {
+        is Content.Text -> content.text
+        is Content.Sticker -> content.builtinId?.let { Content.builtinStickerText(it) } ?: ""
+        else -> ""
+    }
+
+    private fun durationOf(content: Content): Int = (content as? Content.Voice)?.durationMs ?: 0
+
     /** 用已经落在自己媒体目录里的文件补全一条占位消息。 */
     suspend fun finalize(messageId: Long, content: Content, createdAt: Long) {
         val m = messages.byId(messageId) ?: return
-        val mediaName = when (content) {
-            is Content.Image -> houseFile(content.file, "jpg")
-            is Content.Voice -> houseFile(content.file, "m4a")
-            is Content.Text -> null
-        }
+        val mediaName = mediaNameOf(content)
         db.withTransaction {
             messages.update(
                 m.copy(
-                    kind = when (content) {
-                        is Content.Text -> Message.KIND_TEXT
-                        is Content.Image -> Message.KIND_IMAGE
-                        is Content.Voice -> Message.KIND_VOICE
-                    },
-                    text = (content as? Content.Text)?.text ?: "",
+                    kind = kindOf(content),
+                    text = textOf(content),
                     media = mediaName,
-                    durationMs = (content as? Content.Voice)?.durationMs ?: 0,
+                    durationMs = durationOf(content),
                     createdAt = createdAt,
                     status = Message.STATUS_SENT,
                 ),
@@ -251,7 +276,12 @@ class MemberStore(
         val m = messages.byId(messageId) ?: return
         db.withTransaction {
             messages.update(m.copy(kind = kind, media = mediaName, durationMs = durationMs, createdAt = createdAt, status = Message.STATUS_SENT))
-            val preview = if (kind == Message.KIND_IMAGE) "[图片]" else "[语音] ${(durationMs + 999) / 1000}″"
+            val preview = when (kind) {
+                Message.KIND_IMAGE -> "[图片]"
+                Message.KIND_VOICE -> "[语音] ${(durationMs + 999) / 1000}″"
+                Message.KIND_STICKER -> "[表情]"
+                else -> m.text
+            }
             conversations.byId(m.conversationId)?.let { conversations.update(it.copy(lastText = preview, lastAt = createdAt)) }
         }
     }
@@ -295,6 +325,7 @@ class MemberStore(
             val preview = when (kind) {
                 Message.KIND_IMAGE -> "[图片]"
                 Message.KIND_VOICE -> "[语音] ${(durationMs + 999) / 1000}″"
+                Message.KIND_STICKER -> "[表情]"
                 else -> text
             }
             conversations.byId(conversationId)?.let {
@@ -325,11 +356,63 @@ class MemberStore(
         db.withTransaction { contacts.delete(contactId) }
     }
 
-    fun deleteMedia(names: List<String>) {
-        names.forEach { File(mediaDir, it).delete() }
+    /**
+     * 删除消息用到的媒体文件。仍登记在自定义表情表里的图片会保留——
+     * 清空聊天或删会话不该顺手把表情面板里的表情删掉。
+     */
+    suspend fun deleteMedia(names: List<String>) {
+        if (names.isEmpty()) return
+        val keep = stickers.all().map { stickerMediaPath(it.file) }.toSet()
+        names.forEach { name ->
+            if (name !in keep) File(mediaDir, name).delete()
+        }
     }
 
     fun mediaFile(name: String): File = File(mediaDir, name)
+
+    /* ------------------------------------------------------------------ 自定义表情 */
+
+    fun observeStickers(): Flow<List<Sticker>> = stickers.observeAll()
+
+    /** 自定义表情图片所在子目录：`members/<id>/media/stickers/`。 */
+    fun stickersDir(): File = File(mediaDir, "stickers")
+
+    /** 表情记录里的文件名 → 实际图片文件。 */
+    fun stickerFile(name: String): File = File(stickersDir(), name)
+
+    /** 表情记录里的文件名 → 消息 media 字段存的相对路径。 */
+    fun stickerMediaPath(name: String): String = "stickers/$name"
+
+    /** 把一张已经压好的图片收进表情目录并登记；失败返回 null。 */
+    suspend fun addSticker(source: File, name: String = ""): Sticker? {
+        return try {
+            val dir = stickersDir()
+            dir.mkdirs()
+            val ext = source.extension.ifEmpty { "jpg" }
+            val fileName = "${UUID.randomUUID()}.$ext"
+            val target = File(dir, fileName)
+            if (source.absolutePath != target.absolutePath) {
+                if (!source.renameTo(target)) {
+                    source.copyTo(target, overwrite = true)
+                    source.delete()
+                }
+            }
+            val sticker = Sticker(file = fileName, name = name.trim(), createdAt = System.currentTimeMillis())
+            sticker.copy(id = stickers.insert(sticker))
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * 删除一个自定义表情：删记录并删图片文件。
+     * 历史消息引用的是同一个 `stickers/<文件>` 路径，图片删掉后消息会显示占位（不会崩溃）。
+     */
+    suspend fun deleteSticker(id: Long) {
+        val target = stickers.all().firstOrNull { it.id == id } ?: return
+        db.withTransaction { stickers.delete(id) }
+        stickerFile(target.file).delete()
+    }
 
     /* ------------------------------------------------------------------ 事项投票 */
 
@@ -541,6 +624,7 @@ class MemberStore(
     private fun groupPreview(kind: String, text: String): String = when (kind) {
         Message.KIND_IMAGE -> "[图片]"
         Message.KIND_VOICE -> "[语音]"
+        Message.KIND_STICKER -> "[表情]"
         else -> text
     }
 
@@ -553,18 +637,10 @@ class MemberStore(
     ): GroupMessage {
         var insertedId = 0L
         db.withTransaction {
-            val mediaName = when (content) {
-                is Content.Image -> houseFile(content.file, "jpg")
-                is Content.Voice -> houseFile(content.file, "m4a")
-                is Content.Text -> null
-            }
-            val kind = when (content) {
-                is Content.Text -> Message.KIND_TEXT
-                is Content.Image -> Message.KIND_IMAGE
-                is Content.Voice -> Message.KIND_VOICE
-            }
-            val text = (content as? Content.Text)?.text ?: ""
-            val duration = (content as? Content.Voice)?.durationMs ?: 0
+            val mediaName = mediaNameOf(content)
+            val kind = kindOf(content)
+            val text = textOf(content)
+            val duration = durationOf(content)
             insertedId = groups.insertMessage(
                 GroupMessage(
                     groupId = groupId,
@@ -607,18 +683,10 @@ class MemberStore(
 
     suspend fun finalizeGroup(messageId: Long, content: Content, createdAt: Long) {
         val m = groups.message(messageId) ?: return
-        val mediaName = when (content) {
-            is Content.Image -> houseFile(content.file, "jpg")
-            is Content.Voice -> houseFile(content.file, "m4a")
-            is Content.Text -> null
-        }
-        val kind = when (content) {
-            is Content.Text -> Message.KIND_TEXT
-            is Content.Image -> Message.KIND_IMAGE
-            is Content.Voice -> Message.KIND_VOICE
-        }
-        val text = (content as? Content.Text)?.text ?: ""
-        val duration = (content as? Content.Voice)?.durationMs ?: 0
+        val mediaName = mediaNameOf(content)
+        val kind = kindOf(content)
+        val text = textOf(content)
+        val duration = durationOf(content)
         db.withTransaction {
             groups.updateMessage(
                 m.copy(
@@ -654,12 +722,15 @@ class MemberStore(
         db.withTransaction { groups.delete(groupId) }
     }
 
-    /** 把一份媒体文件复制到另一位成员的媒体目录，返回那边的文件名（同名）。 */
-    fun copyMediaIn(source: File): String {
-        mediaDir.mkdirs()
-        val target = File(mediaDir, source.name)
+    /**
+     * 把一份媒体文件复制到另一位成员的媒体目录，返回那边的相对路径。
+     * [relative] 保留子目录（自定义表情是 `stickers/<文件名>`），缺省时沿用源文件名。
+     */
+    fun copyMediaIn(source: File, relative: String = source.name): String {
+        val target = File(mediaDir, relative)
+        target.parentFile?.mkdirs()
         if (!target.exists()) source.copyTo(target, overwrite = true)
-        return source.name
+        return relative
     }
 
     @Throws(IOException::class)

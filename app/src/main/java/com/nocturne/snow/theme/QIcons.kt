@@ -143,6 +143,20 @@ object QIcons {
         )
     }
     val play: ImageVector by lazy { qIcon("play", "M8,5.2 L19,12 L8,18.8 Z") }
+    val pause: ImageVector by lazy { qIcon("pause", "M8.5,5.5 V18.5", "M15.5,5.5 V18.5") }
+    /** 表情面板：一张折角的小贴纸，两只眼睛加一个微笑。 */
+    val sticker: ImageVector by lazy {
+        qIcon(
+            "sticker",
+            "M4.5,6.5 C4.5,5.4 5.4,4.5 6.5,4.5 H17.5 C18.6,4.5 19.5,5.4 19.5,6.5 V14 L14,19.5 H6.5 C5.4,19.5 4.5,18.6 4.5,17.5 Z",
+            "M14,19.5 V15.5 C14,14.6 14.6,14 15.5,14 H19.5",
+            "M8.6,13.4 C9.8,15.2 14.2,15.2 15.4,13.4",
+            fills = listOf(
+                "M9,8.6 A1.1,1.1 0 1,0 9,10.8 A1.1,1.1 0 1,0 9,8.6 Z",
+                "M15,8.6 A1.1,1.1 0 1,0 15,10.8 A1.1,1.1 0 1,0 15,8.6 Z",
+            ),
+        )
+    }
     val eye: ImageVector by lazy {
         qIcon(
             "eye",

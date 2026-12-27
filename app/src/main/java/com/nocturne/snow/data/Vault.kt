@@ -228,6 +228,22 @@ class Vault(context: Context) {
         }
     }
 
+    /* ------------------------------------------------------------------ 自定义表情 */
+
+    /**
+     * 从相册选一张图加进当前成员的自定义表情：压成 JPEG 后收进 `members/<id>/media/stickers/`，
+     * 并写当前成员库的 stickers 表。失败返回 false。
+     */
+    suspend fun addSticker(uri: Uri): Boolean = withContext(Dispatchers.IO) {
+        val store = _store.value ?: return@withContext false
+        try {
+            val file = ImageStore.import(app, uri)
+            store.addSticker(file) != null
+        } catch (e: Exception) {
+            false
+        }
+    }
+
     /* ------------------------------------------------------------------ 群聊发送 */
 
     /** 群聊只属于当前成员自己的世界，不镜像给其他成员。 */
@@ -286,7 +302,8 @@ class Vault(context: Context) {
         val fromContact = message.senderContactId == null
         var mediaName: String? = null
         if (message.media != null) {
-            mediaName = targetStore.copyMediaIn(store.mediaFile(message.media))
+            // 保留相对路径：自定义表情是 stickers/<文件名>，对端也放进自己的 stickers/ 子目录
+            mediaName = targetStore.copyMediaIn(store.mediaFile(message.media), message.media)
         }
         targetStore.insertMirrored(
             conversationId = targetConversation,

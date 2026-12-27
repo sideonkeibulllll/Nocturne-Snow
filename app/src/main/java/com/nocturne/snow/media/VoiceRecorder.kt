@@ -66,7 +66,7 @@ class VoiceRecorder(context: Context, private val scope: CoroutineScope) {
             ticker = scope.launch {
                 while (isActive && recorder === next) {
                     level.value = (runCatching { next.maxAmplitude }.getOrDefault(0) / 12000f).coerceIn(0.04f, 1f)
-                    elapsedMs.value = (System.currentTimeMillis() - startedAt).toInt()
+                    elapsedMs.value = (System.currentTimeMillis() - startedAt).toInt().coerceAtMost(MAX_MS)
                     delay(70)
                 }
             }
@@ -83,7 +83,8 @@ class VoiceRecorder(context: Context, private val scope: CoroutineScope) {
     /** 结束并返回录音；说话太短时返回 null（文件会被删掉）。 */
     fun stop(): Result? {
         val current = recorder ?: return null
-        val duration = System.currentTimeMillis() - startedAt
+        // 到达 60 秒上限自动收尾时，时长按上限记，避免出现 61″
+        val duration = (System.currentTimeMillis() - startedAt).coerceAtMost(MAX_MS.toLong())
         ticker?.cancel()
         ticker = null
         recorder = null
@@ -115,6 +116,6 @@ class VoiceRecorder(context: Context, private val scope: CoroutineScope) {
 
     companion object {
         const val MAX_MS = 60_000
-        const val MIN_MS = 600
+        const val MIN_MS = 1_000
     }
 }
