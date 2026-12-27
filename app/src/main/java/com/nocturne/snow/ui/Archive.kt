@@ -241,6 +241,7 @@ private sealed interface ArchiveEntry {
     val key: String
     val name: String
     val tint: String
+    val avatar: String
     val preview: String
     val archivedAt: Long
     val lastAt: Long
@@ -252,6 +253,7 @@ private sealed interface ArchiveEntry {
         override val key: String get() = "p:${row.conversation.id}"
         override val name: String get() = row.cName
         override val tint: String get() = row.cTint
+        override val avatar: String get() = row.cAvatar
         override val preview: String get() = row.conversation.lastText
         override val archivedAt: Long get() = row.archivedAt
         override val lastAt: Long get() = row.conversation.lastAt
@@ -261,6 +263,7 @@ private sealed interface ArchiveEntry {
         override val key: String get() = "g:${row.group.id}"
         override val name: String get() = row.group.name
         override val tint: String get() = row.group.tint
+        override val avatar: String get() = ""
         override val preview: String get() = row.group.lastText
         override val archivedAt: Long get() = row.archivedAt
         override val lastAt: Long get() = row.group.lastAt
@@ -285,7 +288,7 @@ private fun ArchiveItem(
             .padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Avatar(entry.name, entry.tint, 44.dp)
+        Avatar(entry.name, entry.tint, 44.dp, avatar = entry.avatar)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {

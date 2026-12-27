@@ -33,7 +33,7 @@ class Vault(context: Context) {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("system", Context.MODE_PRIVATE)
     private val systemDb = Room.databaseBuilder(app, SystemDatabase::class.java, "system.db")
-        .addMigrations(SystemDatabase.MIGRATION_1_2, SystemDatabase.MIGRATION_2_3)
+        .addMigrations(SystemDatabase.MIGRATION_1_2, SystemDatabase.MIGRATION_2_3, SystemDatabase.MIGRATION_3_4)
         .build()
     private val memberDao = systemDb.memberDao()
     private val keptDao = systemDb.keptMessageDao()
@@ -101,6 +101,7 @@ class Vault(context: Context) {
             memberId = member.id,
             db = db,
             mediaDir = File(File(app.filesDir, "members/${member.id}"), "media"),
+            avatarsDir = File(app.filesDir, "avatars"),
             keepTexts = { items -> writeKeptTexts(items) },
             memberName = member.name,
         )
@@ -165,7 +166,7 @@ class Vault(context: Context) {
     suspend fun completeOnboarding(spaceName: String, member: Member): Boolean {
         val name = spaceName.trim().ifEmpty { DEFAULT_NAME }
         if (member.name.isBlank()) return false
-        val id = memberDao.insert(member.copy(createdAt = System.currentTimeMillis(), isAdmin = true))
+        val id = memberDao.insert(member.copy(createdAt = System.currentTimeMillis(), isAdmin = true, avatar = ""))
         prefs.edit()
             .putBoolean(KEY_ONBOARDED, true)
             .putString(KEY_NAME, name)
@@ -179,7 +180,14 @@ class Vault(context: Context) {
 
     /* ------------------------------------------------------------------ 成员 */
 
-    suspend fun createMember(name: String, bio: String, tint: String, accent: String, mode: String): Boolean {
+    suspend fun createMember(
+        name: String,
+        bio: String,
+        tint: String,
+        accent: String,
+        mode: String,
+        avatar: String = "",
+    ): Boolean {
         if (name.isBlank()) return false
         val id = memberDao.insert(
             Member(
@@ -190,6 +198,7 @@ class Vault(context: Context) {
                 mode = mode,
                 createdAt = System.currentTimeMillis(),
                 isAdmin = false,
+                avatar = avatar,
             ),
         )
         if (id <= 0L) return false
@@ -202,6 +211,7 @@ class Vault(context: Context) {
         if (member.name.isBlank()) return
         // 密码与管理员身份只走各自的专用方法，避免旧界面副本把新改的值覆盖回去
         val existing = memberDao.byId(member.id) ?: member
+        val oldAvatar = existing.avatar
         val merged = member.copy(passwordHash = existing.passwordHash, isAdmin = existing.isAdmin)
         memberDao.update(merged)
         synchronized(cache) { cache[merged.id]?.memberName = merged.name }
@@ -212,6 +222,10 @@ class Vault(context: Context) {
                 store.syncContacts(listOf(merged))
                 store.ensureDefaultGroup()
             }.onFailure { Log.w(TAG, "update member ${merged.id} in world ${m.id} failed", it) }
+        }
+        // 换了头像或恢复默认：旧头像文件不再被任何成员引用时清掉（通讯录同步已指向新头像）
+        if (oldAvatar.isNotEmpty() && oldAvatar != merged.avatar && memberDao.all().none { it.avatar == oldAvatar }) {
+            ImageStore.deleteAvatar(app, oldAvatar)
         }
     }
 

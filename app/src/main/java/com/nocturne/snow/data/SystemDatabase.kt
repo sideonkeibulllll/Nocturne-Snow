@@ -35,6 +35,8 @@ data class Member(
     @ColumnInfo(defaultValue = "''") val passwordHash: String = "",
     /** 是否为管理员：只有管理员可以请离成员、调整管理员。 */
     @ColumnInfo(defaultValue = "0") val isAdmin: Boolean = false,
+    /** 自定义头像文件名（filesDir/avatars/ 下）；空字符串表示沿用色块与名字首字。 */
+    @ColumnInfo(defaultValue = "''") val avatar: String = "",
 )
 
 @Dao
@@ -110,7 +112,7 @@ interface KeptMessageDao {
     suspend fun deleteAll()
 }
 
-@Database(entities = [Member::class, KeptMessage::class], version = 3, exportSchema = false)
+@Database(entities = [Member::class, KeptMessage::class], version = 4, exportSchema = false)
 abstract class SystemDatabase : RoomDatabase() {
     abstract fun memberDao(): MemberDao
     abstract fun keptMessageDao(): KeptMessageDao
@@ -138,6 +140,13 @@ abstract class SystemDatabase : RoomDatabase() {
                         "`senderName` TEXT NOT NULL, `text` TEXT NOT NULL, " +
                         "`createdAt` INTEGER NOT NULL, `keptAt` INTEGER NOT NULL)",
                 )
+            }
+        }
+
+        /** 版本 3 → 4：成员增加自定义头像文件名，只加列不动旧成员数据。 */
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `members` ADD COLUMN `avatar` TEXT NOT NULL DEFAULT ''")
             }
         }
     }

@@ -46,6 +46,44 @@ object ImageStore {
         file
     }
 
+    /* ------------------------------------------------------------------ 自定义头像 */
+
+    /** 自定义头像目录：应用私有 filesDir/avatars/，所有成员与联系人共用。 */
+    fun avatarsDir(context: Context): File = File(context.filesDir, "avatars")
+
+    /** 头像文件名 → 实际文件；空白或带路径分隔符的名字一律视为没有头像。 */
+    fun avatarFile(context: Context, name: String): File? {
+        if (name.isBlank() || name.contains('/') || name.contains('\\') || name.contains("..")) return null
+        return File(avatarsDir(context), name)
+    }
+
+    /**
+     * 把已经压好的临时图片（[import] 的产物）收进头像目录，返回唯一文件名。
+     * 失败抛 IOException，由调用方提示并保留弹层。
+     */
+    suspend fun storeAvatar(context: Context, source: File): String = withContext(Dispatchers.IO) {
+        if (!source.isFile) throw IOException("头像图片不存在")
+        val dir = avatarsDir(context)
+        if (!dir.exists() && !dir.mkdirs()) throw IOException("无法创建头像目录")
+        val name = "${UUID.randomUUID()}.jpg"
+        val target = File(dir, name)
+        try {
+            if (!source.renameTo(target)) {
+                source.copyTo(target, overwrite = true)
+                source.delete()
+            }
+        } catch (e: Exception) {
+            target.delete()
+            throw e
+        }
+        name
+    }
+
+    /** 删除不再使用的头像文件；文件不存在或名字不合法时静默忽略。 */
+    fun deleteAvatar(context: Context, name: String) {
+        runCatching { avatarFile(context, name)?.delete() }
+    }
+
     /** 界面用的位图缓存：同一张图反复滚动时不重复解码。 */
     private val cache = object : LruCache<String, Bitmap>(48) {
         override fun sizeOf(key: String, value: Bitmap): Int = maxOf(1, value.byteCount / (1024 * 1024))

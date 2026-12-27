@@ -264,7 +264,7 @@ private fun ContactResultCard(contact: Contact, keyword: String, onClick: () -> 
                 .clickable(onClick = onClick),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Avatar(contact.name, contact.tint, 40.dp)
+            Avatar(contact.name, contact.tint, 40.dp, avatar = contact.avatar)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(
@@ -309,7 +309,7 @@ private fun MessageResultCard(message: SearchMessage, keyword: String, onClick: 
                 .clickable(onClick = onClick),
             verticalAlignment = Alignment.Top,
         ) {
-            Avatar(message.peerName, message.peerTint, 36.dp)
+            Avatar(message.peerName, message.peerTint, 36.dp, avatar = message.peerAvatar)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {

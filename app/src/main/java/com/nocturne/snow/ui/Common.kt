@@ -12,6 +12,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -58,7 +59,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -152,7 +156,25 @@ object TimeText {
  * ------------------------------------------------------------------------- */
 
 @Composable
-fun Avatar(name: String, tintId: String, size: Dp, modifier: Modifier = Modifier) {
+fun Avatar(name: String, tintId: String, size: Dp, modifier: Modifier = Modifier, avatar: String? = null) {
+    val context = LocalContext.current
+    // 自定义头像文件存在就用图片圆形裁剪显示；文件缺失或解码失败时优雅回退到色块 + 首字
+    val file = remember(avatar, context) {
+        avatar?.takeIf { it.isNotBlank() }?.let { ImageStore.avatarFile(context, it) }?.takeIf { it.isFile }
+    }
+    val bitmap by rememberBitmap(file, 256)
+    val image = bitmap
+    if (image != null) {
+        Image(
+            bitmap = image.asImageBitmap(),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+                .size(size)
+                .clip(CircleShape),
+        )
+        return
+    }
     val tint = accentById(tintId)
     Box(
         modifier
@@ -503,7 +525,7 @@ fun InfoBanner(text: String, modifier: Modifier = Modifier) {
     }
 }
 
-/** 把媒体目录里的图片读成位图（带缓存）。 */
+/** 把媒体目录里的图片读成位图（带缓存）；targetPx 控制解码尺寸，头像之类小图可以传小一点。 */
 @Composable
-fun rememberBitmap(file: File?): State<Bitmap?> =
-    produceState<Bitmap?>(null, file) { value = file?.let { runCatching { ImageStore.load(it) }.getOrNull() } }
+fun rememberBitmap(file: File?, targetPx: Int = 1440): State<Bitmap?> =
+    produceState<Bitmap?>(null, file, targetPx) { value = file?.let { runCatching { ImageStore.load(it, targetPx) }.getOrNull() } }

@@ -106,7 +106,7 @@ fun ConversationsTab(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Avatar(member.name, member.tint, 24.dp)
+                Avatar(member.name, member.tint, 24.dp, avatar = member.avatar)
                 Text(
                     member.name,
                     style = QType.sub,
@@ -287,6 +287,7 @@ private sealed interface ChatEntry {
     val lastAt: Long
     val name: String
     val tint: String
+    val avatar: String
     val preview: String
     val unread: Int
 
@@ -296,6 +297,7 @@ private sealed interface ChatEntry {
         override val lastAt: Long get() = row.conversation.lastAt
         override val name: String get() = row.cName
         override val tint: String get() = row.cTint
+        override val avatar: String get() = row.cAvatar
         override val preview: String get() = row.conversation.lastText
         override val unread: Int get() = row.conversation.unread
     }
@@ -306,6 +308,7 @@ private sealed interface ChatEntry {
         override val lastAt: Long get() = row.group.lastAt
         override val name: String get() = row.group.name
         override val tint: String get() = row.group.tint
+        override val avatar: String get() = ""
         override val preview: String get() = row.group.lastText
         override val unread: Int get() = row.group.unread
         val isDefault: Boolean get() = row.group.isDefault || row.group.syncKey == Group.DEFAULT_SYNC_KEY
@@ -326,7 +329,7 @@ private fun ConversationItem(entry: ChatEntry, onClick: () -> Unit, onLongPress:
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box {
-            Avatar(entry.name, entry.tint, 44.dp)
+            Avatar(entry.name, entry.tint, 44.dp, avatar = entry.avatar)
             if (entry.pinned) {
                 Box(
                     Modifier
@@ -535,7 +538,7 @@ private fun ContactRow(contact: Contact, subtitle: String, onClick: () -> Unit, 
             .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Avatar(contact.name, contact.tint, 40.dp)
+        Avatar(contact.name, contact.tint, 40.dp, avatar = contact.avatar)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(contact.name, style = QType.sub, color = q.ink, maxLines = 1)
@@ -588,7 +591,7 @@ fun SelfTab(
                     .clickable(onClick = onOpenProfile),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Avatar(member.name, member.tint, 56.dp)
+                Avatar(member.name, member.tint, 56.dp, avatar = member.avatar)
                 Spacer(Modifier.width(16.dp))
                 Column(Modifier.weight(1f)) {
                     Text(member.name, style = QType.h2, color = q.ink, maxLines = 1)
@@ -679,7 +682,7 @@ fun SelfTab(
                     Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = m.id != member.id) { onOpenPanel() },
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Avatar(m.name, m.tint, 32.dp)
+                    Avatar(m.name, m.tint, 32.dp, avatar = m.avatar)
                     Spacer(Modifier.width(12.dp))
                     Text(m.name, style = QType.sub, color = q.ink, modifier = Modifier.weight(1f), maxLines = 1)
                     if (m.id == member.id) {

@@ -261,6 +261,7 @@ fun MomentsScreen(
                         name = "我",
                         tint = member.tint,
                         role = "此刻醒着",
+                        avatar = member.avatar,
                         selected = null in liked,
                         onClick = {
                             scope.launch { runCatching { store.toggleMomentLike(momentId, null) } }
@@ -272,6 +273,7 @@ fun MomentsScreen(
                             name = c.name,
                             tint = c.tint,
                             role = if (c.memberId != null) "同住成员" else "联系人",
+                            avatar = c.avatar,
                             selected = c.id in liked,
                             onClick = {
                                 scope.launch { runCatching { store.toggleMomentLike(momentId, c.id) } }
@@ -300,6 +302,7 @@ fun MomentsScreen(
                     name = "我",
                     tint = member.tint,
                     role = "此刻醒着",
+                    avatar = member.avatar,
                     selected = commentAuthor == null,
                     onClick = {
                         commentAuthor = null
@@ -312,6 +315,7 @@ fun MomentsScreen(
                         name = c.name,
                         tint = c.tint,
                         role = if (c.memberId != null) "同住成员" else "联系人",
+                        avatar = c.avatar,
                         selected = commentAuthor == c.id,
                         onClick = {
                             commentAuthor = c.id
@@ -387,12 +391,13 @@ private fun MomentCard(
     val q = LocalQ.current
     val name = authorName(mv.moment.authorContactId, contacts)
     val tint = authorTint(mv.moment.authorContactId, me, contacts)
+    val avatar = authorAvatar(mv.moment.authorContactId, me, contacts)
     val media = mv.mediaNames
     val likedByMe = mv.likes.any { it.authorContactId == null }
 
     Panel(Modifier.fillMaxWidth(), padding = 14.dp) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Avatar(name, tint, 40.dp)
+            Avatar(name, tint, 40.dp, avatar = avatar)
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(name, style = QType.sub, color = q.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -498,6 +503,7 @@ private fun MomentCard(
         if (commenting) {
             val cName = authorName(commentAuthor, contacts)
             val cTint = authorTint(commentAuthor, me, contacts)
+            val cAvatar = authorAvatar(commentAuthor, me, contacts)
             Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
                 Row(
                     Modifier.fillMaxWidth(),
@@ -514,7 +520,7 @@ private fun MomentCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        Avatar(cName, cTint, 20.dp)
+                        Avatar(cName, cTint, 20.dp, avatar = cAvatar)
                         Text(
                             cName,
                             style = QType.label,
@@ -763,6 +769,7 @@ private fun MomentComposer(
             IdentityAvatar(
                 name = "我",
                 tint = me.tint,
+                avatar = me.avatar,
                 selected = author == null,
                 onClick = { author = null },
             )
@@ -770,6 +777,7 @@ private fun MomentComposer(
                 IdentityAvatar(
                     name = c.name,
                     tint = c.tint,
+                    avatar = c.avatar,
                     selected = author == c.id,
                     onClick = { author = c.id },
                 )
@@ -899,7 +907,7 @@ private fun MomentComposer(
 }
 
 @Composable
-private fun IdentityAvatar(name: String, tint: String, selected: Boolean, onClick: () -> Unit) {
+private fun IdentityAvatar(name: String, tint: String, avatar: String = "", selected: Boolean, onClick: () -> Unit) {
     val q = LocalQ.current
     Column(
         Modifier
@@ -916,7 +924,7 @@ private fun IdentityAvatar(name: String, tint: String, selected: Boolean, onClic
                 .padding(3.dp),
             contentAlignment = Alignment.Center,
         ) {
-            Avatar(name, tint, 38.dp)
+            Avatar(name, tint, 38.dp, avatar = avatar)
         }
         Text(
             name,
@@ -934,7 +942,7 @@ private fun IdentityAvatar(name: String, tint: String, selected: Boolean, onClic
  * ------------------------------------------------------------------------- */
 
 @Composable
-private fun PickerIdentityRow(name: String, tint: String, role: String, selected: Boolean, onClick: () -> Unit) {
+private fun PickerIdentityRow(name: String, tint: String, role: String, avatar: String = "", selected: Boolean, onClick: () -> Unit) {
     val q = LocalQ.current
     val shape = RoundedCornerShape(16.dp)
     Row(
@@ -948,7 +956,7 @@ private fun PickerIdentityRow(name: String, tint: String, role: String, selected
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Avatar(name, tint, 36.dp)
+        Avatar(name, tint, 36.dp, avatar = avatar)
         Column(Modifier.weight(1f)) {
             Text(name, style = QType.sub, color = q.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(role, style = QType.small, color = q.inkFaint)
@@ -974,4 +982,9 @@ private fun authorName(contactId: Long?, contacts: Map<Long, Contact>): String =
 private fun authorTint(contactId: Long?, me: Member, contacts: Map<Long, Contact>): String = when {
     contactId == null -> me.tint
     else -> contacts[contactId]?.tint ?: "songyan"
+}
+
+private fun authorAvatar(contactId: Long?, me: Member, contacts: Map<Long, Contact>): String = when {
+    contactId == null -> me.avatar
+    else -> contacts[contactId]?.avatar.orEmpty()
 }

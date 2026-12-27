@@ -70,7 +70,7 @@ fun SelfProfileScreen(
             Modifier.fillMaxWidth().padding(top = 20.dp, bottom = 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Avatar(member.name, member.tint, 72.dp)
+            Avatar(member.name, member.tint, 72.dp, avatar = member.avatar)
             Spacer(Modifier.height(14.dp))
             Text(member.name, style = QType.h2, color = q.ink, maxLines = 1)
             Text(
@@ -190,7 +190,7 @@ fun ContactProfileScreen(
             Modifier.fillMaxWidth().padding(top = 20.dp, bottom = 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Avatar(c.name, c.tint, 72.dp)
+            Avatar(c.name, c.tint, 72.dp, avatar = c.avatar)
             Spacer(Modifier.height(14.dp))
             Text(c.name, style = QType.h2, color = q.ink, maxLines = 1)
             Text(

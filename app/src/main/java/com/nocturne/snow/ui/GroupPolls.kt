@@ -81,6 +81,11 @@ fun GroupPollsPanel(
         else -> contacts.firstOrNull { it.id == voterContactId }?.tint ?: "songyan"
     }
 
+    fun voterAvatar(voterContactId: Long?): String = when {
+        voterContactId == null -> me.avatar
+        else -> contacts.firstOrNull { it.id == voterContactId }?.avatar ?: ""
+    }
+
     fun castVote(target: Pair<GroupPollView, GroupPollOptionView>, voter: Long?) {
         voting = null
         val (pv, ov) = target
@@ -141,6 +146,7 @@ fun GroupPollsPanel(
                                 allMembers = allMembers,
                                 voterName = { voterName(it) },
                                 voterTint = { voterTint(it) },
+                                voterAvatar = { voterAvatar(it) },
                                 onVote = { ov -> voting = pv to ov },
                                 onDecide = { deciding = pv },
                                 onReopen = {},
@@ -160,6 +166,7 @@ fun GroupPollsPanel(
                                 allMembers = allMembers,
                                 voterName = { voterName(it) },
                                 voterTint = { voterTint(it) },
+                                voterAvatar = { voterAvatar(it) },
                                 onVote = {},
                                 onDecide = {},
                                 onReopen = {
@@ -215,6 +222,7 @@ fun GroupPollsPanel(
                     name = me.name,
                     tint = me.tint,
                     role = "此刻醒着",
+                    avatar = me.avatar,
                     onClick = { castVote(target, null) },
                 )
                 Spacer(Modifier.height(8.dp))
@@ -223,6 +231,7 @@ fun GroupPollsPanel(
                         name = contact.name,
                         tint = contact.tint,
                         role = "群成员",
+                        avatar = contact.avatar,
                         onClick = { castVote(target, contact.id) },
                     )
                     Spacer(Modifier.height(8.dp))
@@ -351,6 +360,7 @@ private fun GroupPollCard(
     allMembers: List<Member>,
     voterName: (Long?) -> String,
     voterTint: (Long?) -> String,
+    voterAvatar: (Long?) -> String,
     onVote: (GroupPollOptionView) -> Unit,
     onDecide: () -> Unit,
     onReopen: () -> Unit,
@@ -380,6 +390,7 @@ private fun GroupPollCard(
         },
         voterName = voterName,
         voterTint = voterTint,
+        voterAvatar = voterAvatar,
         onVote = { uiOption ->
             pv.options.firstOrNull { it.option.id == uiOption.id }?.let(onVote)
         },

@@ -77,6 +77,7 @@ fun PollsPanel(
     peerTint: String,
     peerIsMember: Boolean,
     onDismiss: () -> Unit,
+    peerAvatar: String = "",
 ) {
     val q = LocalQ.current
     val toast = LocalToast.current
@@ -103,6 +104,12 @@ fun PollsPanel(
         voterContactId == null -> me.tint
         else -> contacts.firstOrNull { it.id == voterContactId }?.tint
             ?: if (voterContactId == peerId) peerTint else "songyan"
+    }
+
+    fun voterAvatar(voterContactId: Long?): String = when {
+        voterContactId == null -> me.avatar
+        else -> contacts.firstOrNull { it.id == voterContactId }?.avatar
+            ?: if (voterContactId == peerId) peerAvatar else ""
     }
 
     fun castVote(target: Pair<PollView, PollOptionView>, voter: Long?) {
@@ -169,6 +176,7 @@ fun PollsPanel(
                                 options = pv.toUiOptions(),
                                 voterName = { voterName(it) },
                                 voterTint = { voterTint(it) },
+                                voterAvatar = { voterAvatar(it) },
                                 onVote = { uiOption ->
                                     pv.options.firstOrNull { it.option.id == uiOption.id }?.let { voting = pv to it }
                                 },
@@ -193,6 +201,7 @@ fun PollsPanel(
                                 options = pv.toUiOptions(),
                                 voterName = { voterName(it) },
                                 voterTint = { voterTint(it) },
+                                voterAvatar = { voterAvatar(it) },
                                 onVote = {},
                                 onDecide = {},
                                 onReopen = {
@@ -246,6 +255,7 @@ fun PollsPanel(
                     name = me.name,
                     tint = me.tint,
                     role = "此刻醒着",
+                    avatar = me.avatar,
                     onClick = { castVote(target, null) },
                 )
                 Spacer(Modifier.height(8.dp))
@@ -253,6 +263,7 @@ fun PollsPanel(
                     name = peerLabel,
                     tint = peerTint,
                     role = if (peerIsMember) "同住成员" else "联系人",
+                    avatar = contacts.firstOrNull { it.id == peerId }?.avatar ?: peerAvatar,
                     onClick = {
                         val peer = peerId
                         if (peer == null) {
@@ -355,6 +366,7 @@ internal fun PollCard(
     options: List<PollUiOption>,
     voterName: (Long?) -> String,
     voterTint: (Long?) -> String,
+    voterAvatar: (Long?) -> String = { "" },
     onVote: (PollUiOption) -> Unit,
     onDecide: () -> Unit,
     onReopen: () -> Unit,
@@ -443,6 +455,7 @@ internal fun PollCard(
                     decided = closed && decidedOptionId == ov.id,
                     voterName = voterName,
                     voterTint = voterTint,
+                    voterAvatar = voterAvatar,
                     onClick = { onVote(ov) },
                 )
             }
@@ -469,6 +482,7 @@ private fun PollOptionRow(
     decided: Boolean,
     voterName: (Long?) -> String,
     voterTint: (Long?) -> String,
+    voterAvatar: (Long?) -> String,
     onClick: () -> Unit,
 ) {
     val q = LocalQ.current
@@ -526,7 +540,7 @@ private fun PollOptionRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 voters.forEach { voter ->
-                    Avatar(voterName(voter), voterTint(voter), 22.dp)
+                    Avatar(voterName(voter), voterTint(voter), 22.dp, avatar = voterAvatar(voter))
                 }
                 Text(
                     voters.joinToString("、") { voterName(it) },
@@ -632,7 +646,7 @@ internal fun CreatePollSheet(
  * ------------------------------------------------------------------------- */
 
 @Composable
-internal fun IdentityRow(name: String, tint: String, role: String, onClick: () -> Unit) {
+internal fun IdentityRow(name: String, tint: String, role: String, avatar: String = "", onClick: () -> Unit) {
     val q = LocalQ.current
     val shape = RoundedCornerShape(16.dp)
     Row(
@@ -646,7 +660,7 @@ internal fun IdentityRow(name: String, tint: String, role: String, onClick: () -
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Avatar(name, tint, 40.dp)
+        Avatar(name, tint, 40.dp, avatar = avatar)
         Column(Modifier.weight(1f)) {
             Text(name, style = QType.sub, color = q.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(role, style = QType.small, color = q.inkFaint)

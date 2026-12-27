@@ -371,7 +371,7 @@ fun ChatScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Avatar(row?.cName ?: "·", row?.cTint ?: "songyan", 36.dp)
+                    Avatar(row?.cName ?: "·", row?.cTint ?: "songyan", 36.dp, avatar = row?.cAvatar)
                     Column {
                         Text(
                             row?.cName ?: "",
@@ -520,7 +520,7 @@ fun ChatScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         if (speakAsOther) {
-                            Avatar(row?.cName ?: "TA", row?.cTint ?: "songyan", 40.dp)
+                            Avatar(row?.cName ?: "TA", row?.cTint ?: "songyan", 40.dp, avatar = row?.cAvatar)
                             Box(
                                 Modifier
                                     .align(Alignment.BottomEnd)
@@ -533,7 +533,7 @@ fun ChatScreen(
                                 Box(Modifier.size(6.dp).clip(CircleShape).background(q.primary))
                             }
                         } else {
-                            Avatar(me.name, me.tint, 40.dp)
+                            Avatar(me.name, me.tint, 40.dp, avatar = me.avatar)
                         }
                     }
 
@@ -728,6 +728,7 @@ fun ChatScreen(
                 peerId = row?.conversation?.contactId,
                 peerName = row?.cName ?: "",
                 peerTint = row?.cTint ?: "songyan",
+                peerAvatar = row?.cAvatar.orEmpty(),
                 peerIsMember = row?.cMemberId != null,
                 onDismiss = { pollsOpen = false },
             )
@@ -881,7 +882,7 @@ private fun MessageBubble(
         verticalAlignment = Alignment.Bottom,
     ) {
         if (!fromMe) {
-            Avatar(row?.cName ?: "TA", row?.cTint ?: "songyan", 32.dp)
+            Avatar(row?.cName ?: "TA", row?.cTint ?: "songyan", 32.dp, avatar = row?.cAvatar)
             Spacer(Modifier.width(8.dp))
         }
         Column(horizontalAlignment = if (fromMe) Alignment.End else Alignment.Start) {

@@ -36,6 +36,8 @@ data class Contact(
     val tint: String = "songyan",
     val bio: String = "",
     val createdAt: Long = 0L,
+    /** 自定义头像文件名（filesDir/avatars/ 下）；空字符串表示沿用色块与名字首字。 */
+    @ColumnInfo(defaultValue = "''") val avatar: String = "",
 )
 
 @Entity(
@@ -108,6 +110,7 @@ data class ConversationRow(
     val cName: String,
     val cTint: String,
     val cMemberId: Long?,
+    val cAvatar: String = "",
 )
 
 /* ----------------------------------------------------------------------------
@@ -248,6 +251,7 @@ data class ArchivedConversationRow(
     val cTint: String,
     val cMemberId: Long?,
     val archivedAt: Long,
+    val cAvatar: String = "",
 )
 
 /** 归档列表行：群聊 + 真实成员数 + 封存时间。 */
@@ -531,6 +535,7 @@ data class PrivateMessageSearchRow(
     val cTint: String,
     val cMemberId: Long?,
     val senderContactId: Long?,
+    val cAvatar: String = "",
     val kind: String,
     val text: String,
     val media: String?,
@@ -676,7 +681,7 @@ interface ContactDao {
 @Dao
 interface ConversationDao {
     @Query(
-        "SELECT c.*, ct.name AS cName, ct.tint AS cTint, ct.memberId AS cMemberId " +
+        "SELECT c.*, ct.name AS cName, ct.tint AS cTint, ct.memberId AS cMemberId, ct.avatar AS cAvatar " +
             "FROM conversations c JOIN contacts ct ON ct.id = c.contactId " +
             "ORDER BY c.pinned DESC, c.lastAt DESC, c.id DESC",
     )
@@ -684,7 +689,7 @@ interface ConversationDao {
 
     /** 活跃会话：过滤掉已封存的，按置顶与最近活动排序。 */
     @Query(
-        "SELECT c.*, ct.name AS cName, ct.tint AS cTint, ct.memberId AS cMemberId " +
+        "SELECT c.*, ct.name AS cName, ct.tint AS cTint, ct.memberId AS cMemberId, ct.avatar AS cAvatar " +
             "FROM conversations c JOIN contacts ct ON ct.id = c.contactId " +
             "WHERE c.id NOT IN (SELECT conversationId FROM archived_conversations) " +
             "ORDER BY c.pinned DESC, c.lastAt DESC, c.id DESC",
@@ -693,7 +698,8 @@ interface ConversationDao {
 
     /** 归档会话：按封存时间倒序。 */
     @Query(
-        "SELECT c.*, ct.name AS cName, ct.tint AS cTint, ct.memberId AS cMemberId, a.archivedAt AS archivedAt " +
+        "SELECT c.*, ct.name AS cName, ct.tint AS cTint, ct.memberId AS cMemberId, ct.avatar AS cAvatar, " +
+            "a.archivedAt AS archivedAt " +
             "FROM conversations c JOIN contacts ct ON ct.id = c.contactId " +
             "JOIN archived_conversations a ON a.conversationId = c.id " +
             "ORDER BY a.archivedAt DESC, c.id DESC",
@@ -701,7 +707,7 @@ interface ConversationDao {
     fun observeArchived(): Flow<List<ArchivedConversationRow>>
 
     @Query(
-        "SELECT c.*, ct.name AS cName, ct.tint AS cTint, ct.memberId AS cMemberId " +
+        "SELECT c.*, ct.name AS cName, ct.tint AS cTint, ct.memberId AS cMemberId, ct.avatar AS cAvatar " +
             "FROM conversations c JOIN contacts ct ON ct.id = c.contactId WHERE c.id = :id",
     )
     fun observeById(id: Long): Flow<ConversationRow?>
@@ -773,7 +779,7 @@ interface MessageDao {
      */
     @Query(
         "SELECT m.id AS id, m.conversationId AS conversationId, ct.name AS cName, ct.tint AS cTint, " +
-            "ct.memberId AS cMemberId, m.senderContactId AS senderContactId, m.kind AS kind, m.text AS text, " +
+            "ct.memberId AS cMemberId, ct.avatar AS cAvatar, m.senderContactId AS senderContactId, m.kind AS kind, m.text AS text, " +
             "m.media AS media, m.durationMs AS durationMs, m.createdAt AS createdAt, m.status AS status, " +
             "EXISTS(SELECT 1 FROM archived_conversations a WHERE a.conversationId = m.conversationId) AS archived " +
             "FROM messages m JOIN conversations c ON c.id = m.conversationId JOIN contacts ct ON ct.id = c.contactId " +
@@ -1112,7 +1118,7 @@ interface MomentDao {
         Sticker::class,
         Moment::class, MomentLike::class, MomentComment::class,
     ],
-    version = 8,
+    version = 9,
     exportSchema = false,
 )
 abstract class MemberDatabase : RoomDatabase() {
@@ -1325,8 +1331,15 @@ abstract class MemberDatabase : RoomDatabase() {
             }
         }
 
+        /** 版本 8 → 9：联系人增加自定义头像文件名，只加列不动旧数据。 */
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `contacts` ADD COLUMN `avatar` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         val MIGRATIONS: Array<Migration> =
-            arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
+            arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
     }
 }
 

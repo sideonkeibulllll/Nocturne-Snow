@@ -280,7 +280,7 @@ private fun MemberRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
-            Avatar(member.name, member.tint, 40.dp)
+            Avatar(member.name, member.tint, 40.dp, avatar = member.avatar)
             Canvas(Modifier.size(48.dp)) {
                 val p = progress.value
                 if (p > 0f) {

@@ -35,6 +35,7 @@ data class SearchMessage(
     val targetId: Long,
     val peerName: String,
     val peerTint: String,
+    val peerAvatar: String = "",
     val peerIsMember: Boolean = false,
     val senderContactId: Long? = null,
     val senderName: String? = null,
@@ -70,6 +71,8 @@ class MemberStore(
     val memberId: Long,
     private val db: MemberDatabase,
     val mediaDir: File,
+    /** 自定义头像目录（filesDir/avatars/）；删除普通联系人时顺手清理 TA 自己的头像文件。 */
+    private val avatarsDir: File? = null,
     /** 暗存回调：把删除/清空前的纯文字写进 system.db；失败不影响删除主流程。 */
     private val keepTexts: suspend (List<KeptText>) -> Unit = {},
     /** 当前成员自己的名字，用于暗存里「我」的发送人显示；改名时由 Vault 同步。 */
@@ -133,11 +136,17 @@ class MemberStore(
                     name = member.name,
                     tint = member.tint,
                     bio = member.bio,
+                    avatar = member.avatar,
                     createdAt = System.currentTimeMillis(),
                 ),
             )
-        } else if (existing.name != member.name || existing.tint != member.tint || existing.bio != member.bio) {
-            contacts.update(existing.copy(name = member.name, tint = member.tint, bio = member.bio))
+        } else if (
+            existing.name != member.name ||
+            existing.tint != member.tint ||
+            existing.bio != member.bio ||
+            existing.avatar != member.avatar
+        ) {
+            contacts.update(existing.copy(name = member.name, tint = member.tint, bio = member.bio, avatar = member.avatar))
         }
     }
 
@@ -188,14 +197,33 @@ class MemberStore(
     /** 这段会话是否已封存（搜索结果跳转时据此保持只读档案语义）。 */
     suspend fun isConversationArchived(conversationId: Long): Boolean = conversations.isArchived(conversationId)
 
-    suspend fun updateContact(contact: Contact) = contacts.update(contact)
+    suspend fun updateContact(contact: Contact) {
+        val old = contacts.byId(contact.id)
+        contacts.update(contact)
+        // 普通联系人换头像或恢复默认后，旧头像文件不再被引用，顺手清掉；成员联系人的头像文件与成员共用，不能删
+        if (old != null && old.memberId == null && old.avatar.isNotEmpty() && old.avatar != contact.avatar) {
+            deleteAvatarFile(old.avatar)
+        }
+    }
 
     /** 新建一位不属于任何成员的普通联系人。 */
-    suspend fun createContact(name: String, bio: String, tint: String): Contact {
+    suspend fun createContact(name: String, bio: String, tint: String, avatar: String = ""): Contact {
         val id = contacts.insert(
-            Contact(name = name.trim(), bio = bio.trim(), tint = tint, createdAt = System.currentTimeMillis()),
+            Contact(
+                name = name.trim(),
+                bio = bio.trim(),
+                tint = tint,
+                createdAt = System.currentTimeMillis(),
+                avatar = avatar,
+            ),
         )
         return contacts.byId(id)!!
+    }
+
+    private fun deleteAvatarFile(name: String) {
+        val dir = avatarsDir ?: return
+        if (name.isBlank() || name.contains('/') || name.contains('\\') || name.contains("..")) return
+        runCatching { File(dir, name).delete() }
     }
 
     /**
@@ -488,10 +516,15 @@ class MemberStore(
     }
 
     suspend fun deleteContact(contactId: Long) {
+        val contact = contacts.byId(contactId)
         conversations.byContactId(contactId)?.let { conv ->
             keep(keptFromConversation(conv.id))
         }
         db.withTransaction { contacts.delete(contactId) }
+        // 普通联系人删除时一并删掉 TA 自己的头像文件；同住成员的头像文件与成员共用，保留
+        if (contact != null && contact.memberId == null && contact.avatar.isNotEmpty()) {
+            deleteAvatarFile(contact.avatar)
+        }
     }
 
     /**
@@ -1289,6 +1322,7 @@ class MemberStore(
                         targetId = row.conversationId,
                         peerName = row.cName,
                         peerTint = row.cTint,
+                        peerAvatar = row.cAvatar,
                         peerIsMember = row.cMemberId != null,
                         senderContactId = row.senderContactId,
                         kind = row.kind,

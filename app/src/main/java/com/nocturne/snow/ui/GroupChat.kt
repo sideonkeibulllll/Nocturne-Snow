@@ -141,7 +141,7 @@ fun GroupCreateSheet(
                             .padding(horizontal = 4.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Avatar(contact.name, contact.tint, 36.dp)
+                        Avatar(contact.name, contact.tint, 36.dp, avatar = contact.avatar)
                         Spacer(Modifier.width(12.dp))
                         Text(
                             contact.name,
@@ -401,6 +401,7 @@ fun GroupChatScreen(
     val currentSpeaker = speaker?.let { contactMap[it] }
     val speakerName = currentSpeaker?.name ?: me.name
     val speakerTint = currentSpeaker?.tint ?: me.tint
+    val speakerAvatar = currentSpeaker?.avatar ?: me.avatar
 
     Box(
         Modifier
@@ -552,7 +553,7 @@ fun GroupChatScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         if (speaker != null) {
-                            Avatar(speakerName, speakerTint, 40.dp)
+                            Avatar(speakerName, speakerTint, 40.dp, avatar = speakerAvatar)
                             Box(
                                 Modifier
                                     .align(Alignment.BottomEnd)
@@ -565,7 +566,7 @@ fun GroupChatScreen(
                                 Box(Modifier.size(6.dp).clip(CircleShape).background(q.primary))
                             }
                         } else {
-                            Avatar(me.name, me.tint, 40.dp)
+                            Avatar(me.name, me.tint, 40.dp, avatar = me.avatar)
                         }
                     }
 
@@ -771,7 +772,7 @@ fun GroupChatScreen(
             title = "以谁的身份说话",
             subtitle = "群聊里的每一句话，都可以替群内任意一位成员说出口。",
         ) {
-            SpeakerRow(me.name, me.tint, "我", selected = speaker == null) {
+            SpeakerRow(me.name, me.tint, "我", selected = speaker == null, avatar = me.avatar) {
                 speakerId = null
                 speakerSheet = false
             }
@@ -781,6 +782,7 @@ fun GroupChatScreen(
                     contact.tint,
                     if (contact.id in departedIds) "已离开的成员" else "群成员",
                     selected = speaker == contact.id,
+                    avatar = contact.avatar,
                 ) {
                     speakerId = contact.id
                     speakerSheet = false
@@ -901,6 +903,7 @@ private fun SpeakerRow(
     tint: String,
     role: String,
     selected: Boolean,
+    avatar: String = "",
     onClick: () -> Unit,
 ) {
     val q = LocalQ.current
@@ -912,7 +915,7 @@ private fun SpeakerRow(
             .padding(horizontal = 4.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Avatar(name, tint, 40.dp)
+        Avatar(name, tint, 40.dp, avatar = avatar)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(name, style = QType.sub, color = q.ink, maxLines = 1)
@@ -987,7 +990,7 @@ private fun GroupManageSheet(
             Modifier.fillMaxWidth().heightIn(min = 48.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Avatar(me.name, me.tint, 32.dp)
+            Avatar(me.name, me.tint, 32.dp, avatar = me.avatar)
             Spacer(Modifier.width(12.dp))
             Text(
                 me.name,
@@ -1007,7 +1010,7 @@ private fun GroupManageSheet(
                 Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Avatar(contact.name, contact.tint, 32.dp)
+                Avatar(contact.name, contact.tint, 32.dp, avatar = contact.avatar)
                 Spacer(Modifier.width(12.dp))
                 Text(
                     contact.name,
@@ -1040,7 +1043,7 @@ private fun GroupManageSheet(
                     Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Avatar(contact.name, contact.tint, 32.dp)
+                    Avatar(contact.name, contact.tint, 32.dp, avatar = contact.avatar)
                     Spacer(Modifier.width(12.dp))
                     Text(
                         contact.name,
@@ -1101,6 +1104,8 @@ private fun GroupBubble(
     // 发送人解析：联系人命中用当前资料；未命中（含跨成员镜像的外部联系人哨兵）用快照；否则「已离开的成员」
     val name = sender?.name ?: message.senderName.ifBlank { "已离开的成员" }
     val tint = sender?.tint ?: message.senderTint.ifBlank { "songyan" }
+    // 发送人头像：命中通讯录联系人用其自定义头像；外部/已离开成员只有名字与色快照，回退首字
+    val avatar = sender?.avatar.orEmpty()
     val bubbleColor = if (fromMe) q.primary else q.surfaceLow
     val textColor = if (fromMe) q.onPrimary else q.ink
     val isSticker = message.kind == Message.KIND_STICKER
@@ -1134,7 +1139,7 @@ private fun GroupBubble(
     ) {
         if (!fromMe) {
             if (showHeader) {
-                Avatar(name, tint, 32.dp)
+                Avatar(name, tint, 32.dp, avatar = avatar)
             } else {
                 Spacer(Modifier.width(32.dp))
             }

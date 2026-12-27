@@ -263,7 +263,7 @@ fun SettingsScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                Avatar(m.name, m.tint, 32.dp)
+                                Avatar(m.name, m.tint, 32.dp, avatar = m.avatar)
                                 Text(
                                     label,
                                     style = QType.sub,

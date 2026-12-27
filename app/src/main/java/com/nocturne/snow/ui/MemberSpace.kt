@@ -50,6 +50,7 @@ import com.nocturne.snow.data.Group
 import com.nocturne.snow.data.Member
 import com.nocturne.snow.data.MemberStore
 import com.nocturne.snow.data.Vault
+import com.nocturne.snow.media.ImageStore
 import com.nocturne.snow.theme.LocalQ
 import com.nocturne.snow.theme.QEase
 import com.nocturne.snow.theme.QIcons
@@ -522,10 +523,19 @@ fun MemberSpace(
             initial = null,
             onDismiss = { editor = null },
             busy = saving,
-            onSave = { name, bio, tint, accent, mode ->
+            onSave = { name, bio, tint, accent, mode, pickedAvatar, _ ->
                 val trimmed = name.trim()
                 submitEditor(
-                    action = { vault.createMember(trimmed, bio, tint, accent, mode) },
+                    action = {
+                        if (trimmed.isBlank()) {
+                            false
+                        } else {
+                            val avatar = pickedAvatar?.let { ImageStore.storeAvatar(context, it) }.orEmpty()
+                            val ok = vault.createMember(trimmed, bio, tint, accent, mode, avatar)
+                            if (!ok && avatar.isNotEmpty()) ImageStore.deleteAvatar(context, avatar)
+                            ok
+                        }
+                    },
                     success = "「$trimmed」住进来了",
                     failure = "没能请进来，名字不能为空或写入失败",
                 )
@@ -537,14 +547,22 @@ fun MemberSpace(
             initial = request.member,
             onDismiss = { editor = null },
             busy = saving,
-            onSave = { name, bio, tint, accent, mode ->
+            onSave = { name, bio, tint, accent, mode, pickedAvatar, clearAvatar ->
                 val target = request.member
                 submitEditor(
                     action = {
                         if (name.isBlank()) {
                             false
                         } else {
-                            vault.updateMember(target.copy(name = name.trim(), bio = bio, tint = tint, accent = accent, mode = mode))
+                            // 选了新图就先收进头像目录；恢复默认传空字符串；什么都没动就保持原头像
+                            val avatar = when {
+                                pickedAvatar != null -> ImageStore.storeAvatar(context, pickedAvatar)
+                                clearAvatar -> ""
+                                else -> target.avatar
+                            }
+                            vault.updateMember(
+                                target.copy(name = name.trim(), bio = bio, tint = tint, accent = accent, mode = mode, avatar = avatar),
+                            )
                             true
                         }
                     },
@@ -558,15 +576,21 @@ fun MemberSpace(
             initial = null,
             onDismiss = { editor = null },
             busy = saving,
-            onSave = { name, bio, tint ->
+            onSave = { name, bio, tint, pickedAvatar, _ ->
                 val trimmed = name.trim()
                 submitEditor(
                     action = {
                         if (trimmed.isBlank()) {
                             false
                         } else {
-                            store.createContact(trimmed, bio, tint)
-                            true
+                            val avatar = pickedAvatar?.let { ImageStore.storeAvatar(context, it) }.orEmpty()
+                            try {
+                                store.createContact(trimmed, bio, tint, avatar)
+                                true
+                            } catch (e: Exception) {
+                                if (avatar.isNotEmpty()) ImageStore.deleteAvatar(context, avatar)
+                                throw e
+                            }
                         }
                     },
                     success = "已添加联系人「$trimmed」",
@@ -579,14 +603,25 @@ fun MemberSpace(
             initial = request.contact,
             onDismiss = { editor = null },
             busy = saving,
-            onSave = { name, bio, tint ->
+            onSave = { name, bio, tint, pickedAvatar, clearAvatar ->
                 submitEditor(
                     action = {
                         if (name.isBlank()) {
                             false
                         } else {
-                            store.updateContact(request.contact.copy(name = name.trim(), bio = bio, tint = tint))
-                            true
+                            val old = request.contact
+                            val avatar = when {
+                                pickedAvatar != null -> ImageStore.storeAvatar(context, pickedAvatar)
+                                clearAvatar -> ""
+                                else -> old.avatar
+                            }
+                            try {
+                                store.updateContact(old.copy(name = name.trim(), bio = bio, tint = tint, avatar = avatar))
+                                true
+                            } catch (e: Exception) {
+                                if (avatar.isNotEmpty() && avatar != old.avatar) ImageStore.deleteAvatar(context, avatar)
+                                throw e
+                            }
                         }
                     },
                     success = "联系人资料已保存",
