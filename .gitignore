@@ -13,3 +13,6 @@ captures/
 
 # WorkBuddy 在本项目里的工作记录（本机私有，不进仓库）
 .workbuddy/
+
+# 本地下载服务目录（只放 APK 等分发产物，源码不推这里）
+release/
