@@ -539,14 +539,17 @@ fun SelfTab(
     vault: Vault,
     member: Member,
     members: List<Member>,
+    store: MemberStore,
     onOpenPanel: () -> Unit,
     onOpenProfile: () -> Unit,
     onEditSelf: () -> Unit,
     onNewMember: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenMoments: () -> Unit,
 ) {
     val q = LocalQ.current
     val systemName by vault.systemName.collectAsStateWithLifecycle()
+    val momentCount by store.observeMomentCount().collectAsStateWithLifecycle(initialValue = 0)
     Column(
         Modifier
             .fillMaxSize()
@@ -587,6 +590,38 @@ fun SelfTab(
                     modifier = Modifier.weight(1f),
                 )
                 QButton("编辑资料", onEditSelf, variant = BtnVariant.Tonal, modifier = Modifier.weight(1f))
+            }
+        }
+
+        // 朋友圈入口：展示当前成员世界里的真实动态数
+        Panel(Modifier.padding(horizontal = 20.dp).padding(top = 12.dp), padding = 12.dp) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onOpenMoments)
+                    .padding(horizontal = 4.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    Modifier.size(36.dp).clip(CircleShape).background(q.soft),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(QIcons.moments, contentDescription = null, tint = q.primary, modifier = Modifier.size(18.dp))
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("朋友圈", style = QType.sub, color = q.ink)
+                    Text(
+                        "共 $momentCount 条动态",
+                        style = QType.small,
+                        color = q.inkFaint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Icon(QIcons.chevronRight, contentDescription = "打开朋友圈", tint = q.inkFaint, modifier = Modifier.size(18.dp))
             }
         }
 

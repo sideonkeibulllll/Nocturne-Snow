@@ -40,6 +40,17 @@ class TimeTextTest {
     }
 
     @Test
+    fun `moment label shows relative time`() {
+        val now = at(2026, 12, 25, 20, 0)
+        assertEquals("刚刚", TimeText.momentLabel(at(2026, 12, 25, 20, 0), now, zone))
+        assertEquals("5 分钟前", TimeText.momentLabel(at(2026, 12, 25, 19, 55), now, zone))
+        assertEquals("3 小时前", TimeText.momentLabel(at(2026, 12, 25, 17, 0), now, zone))
+        assertEquals("昨天 22:00", TimeText.momentLabel(at(2026, 12, 24, 22, 0), now, zone))
+        assertEquals("星期三 08:00", TimeText.momentLabel(at(2026, 12, 23, 8, 0), now, zone))
+        assertEquals("2025年12月31日 08:00", TimeText.momentLabel(at(2025, 12, 31, 8, 0), now, zone))
+    }
+
+    @Test
     fun `day separator follows calendar day`() {
         val now = at(2026, 12, 25, 20, 0)
         assertEquals("今天", TimeText.dayLabel(at(2026, 12, 25, 0, 1), now, zone))

@@ -125,6 +125,20 @@ object TimeText {
     fun dayLabel(ts: Long, now: Long, zone: ZoneId = ZoneId.systemDefault()): String =
         date(ts, zone).label(date(now, zone))
 
+    /** 朋友圈动态时间：刚刚 / N 分钟前 / N 小时前 / 昨天 HH:mm / 更早按日期。 */
+    fun momentLabel(ts: Long, now: Long, zone: ZoneId = ZoneId.systemDefault()): String {
+        val diff = now - ts
+        if (diff < 60_000L) return "刚刚"
+        if (diff < 3_600_000L) return "${diff / 60_000L} 分钟前"
+        val day = date(ts, zone)
+        val today = date(now, zone)
+        return when {
+            day == today -> "${diff / 3_600_000L} 小时前"
+            day == today.minusDays(1) -> "昨天 ${fmtClock(ts, zone)}"
+            else -> "${day.label(today)} ${fmtClock(ts, zone)}"
+        }
+    }
+
     fun sameDay(a: Long, b: Long, zone: ZoneId = ZoneId.systemDefault()): Boolean =
         date(a, zone) == date(b, zone)
 

@@ -417,6 +417,83 @@ data class GroupMessageSearchRow(
     val archived: Boolean,
 )
 
+/* ----------------------------------------------------------------------------
+ * 朋友圈：只属于当前成员自己的世界，不跨成员共享、不写 system.db；
+ * 图片存在当前成员媒体目录，删动态时把关联图片一并删除
+ * ------------------------------------------------------------------------- */
+
+@Entity(tableName = "moments")
+data class Moment(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    /** null 表示是「我」发的；否则是当前成员通讯录里某位联系人的 id。 */
+    val authorContactId: Long? = null,
+    val text: String = "",
+    /** 图片文件名（相对这位成员的媒体目录），多图用换行分隔，最多 9 张。 */
+    val media: String = "",
+    val createdAt: Long = 0L,
+) {
+    companion object {
+        const val MAX_MEDIA = 9
+    }
+}
+
+@Entity(
+    tableName = "moment_likes",
+    foreignKeys = [
+        ForeignKey(
+            entity = Moment::class,
+            parentColumns = ["id"],
+            childColumns = ["momentId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [
+        Index("momentId"),
+        Index(value = ["momentId", "authorContactId"], unique = true),
+    ],
+)
+data class MomentLike(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val momentId: Long,
+    /** null 表示是「我」赞的；否则是通讯录里某位联系人的 id。 */
+    val authorContactId: Long? = null,
+    val createdAt: Long = 0L,
+)
+
+@Entity(
+    tableName = "moment_comments",
+    foreignKeys = [
+        ForeignKey(
+            entity = Moment::class,
+            parentColumns = ["id"],
+            childColumns = ["momentId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [Index("momentId")],
+)
+data class MomentComment(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val momentId: Long,
+    /** null 表示是「我」评论的；否则是通讯录里某位联系人的 id。 */
+    val authorContactId: Long? = null,
+    val text: String = "",
+    val createdAt: Long = 0L,
+)
+
+/** 一条动态 + 它的点赞与评论（按时间顺序），供朋友圈卡片流使用。 */
+data class MomentView(
+    val moment: Moment,
+    val likes: List<MomentLike> = emptyList(),
+    val comments: List<MomentComment> = emptyList(),
+) {
+    val mediaNames: List<String> get() = splitMomentMedia(moment.media)
+}
+
+/** 把 `moments.media` 的换行分隔文件名拆回列表。 */
+internal fun splitMomentMedia(media: String): List<String> =
+    media.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+
 @Dao
 interface ContactDao {
     @Query("SELECT * FROM contacts ORDER BY (memberId IS NULL), createdAt, id")
@@ -753,6 +830,52 @@ interface StickerDao {
     suspend fun delete(id: Long)
 }
 
+@Dao
+interface MomentDao {
+    @Query("SELECT * FROM moments ORDER BY createdAt DESC, id DESC")
+    fun observeAll(): Flow<List<Moment>>
+
+    @Query("SELECT * FROM moment_likes ORDER BY createdAt, id")
+    fun observeLikes(): Flow<List<MomentLike>>
+
+    @Query("SELECT * FROM moment_comments ORDER BY createdAt, id")
+    fun observeComments(): Flow<List<MomentComment>>
+
+    @Query("SELECT COUNT(*) FROM moments")
+    fun observeCount(): Flow<Int>
+
+    @Query("SELECT * FROM moments WHERE id = :id")
+    suspend fun byId(id: Long): Moment?
+
+    @Query("SELECT media FROM moments WHERE id = :id")
+    suspend fun mediaOf(id: Long): String?
+
+    @Insert
+    suspend fun insert(moment: Moment): Long
+
+    @Query("DELETE FROM moments WHERE id = :id")
+    suspend fun delete(id: Long)
+
+    /** 同一身份对同一动态是否已赞（NULL 安全比较，「我」= null 不会重复）。 */
+    @Query(
+        "SELECT EXISTS(SELECT 1 FROM moment_likes WHERE momentId = :momentId " +
+            "AND authorContactId IS :authorContactId)",
+    )
+    suspend fun hasLike(momentId: Long, authorContactId: Long?): Boolean
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertLike(like: MomentLike): Long
+
+    @Query("DELETE FROM moment_likes WHERE momentId = :momentId AND authorContactId IS :authorContactId")
+    suspend fun deleteLike(momentId: Long, authorContactId: Long?)
+
+    @Insert
+    suspend fun insertComment(comment: MomentComment): Long
+
+    @Query("DELETE FROM moment_comments WHERE id = :id")
+    suspend fun deleteComment(id: Long)
+}
+
 @Database(
     entities = [
         Contact::class, Conversation::class, Message::class,
@@ -760,8 +883,9 @@ interface StickerDao {
         ArchivedConversation::class, ArchivedGroup::class,
         Poll::class, PollOption::class, PollVote::class,
         Sticker::class,
+        Moment::class, MomentLike::class, MomentComment::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = false,
 )
 abstract class MemberDatabase : RoomDatabase() {
@@ -771,6 +895,7 @@ abstract class MemberDatabase : RoomDatabase() {
     abstract fun groupDao(): GroupDao
     abstract fun pollDao(): PollDao
     abstract fun stickerDao(): StickerDao
+    abstract fun momentDao(): MomentDao
 
     companion object {
         /** 版本 1 → 2：新增群聊三张表，只建表不动旧数据。 */
@@ -869,7 +994,39 @@ abstract class MemberDatabase : RoomDatabase() {
             }
         }
 
-        val MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+        /** 版本 5 → 6：新增朋友圈三张表，只建表不动旧数据；删动态时级联清掉点赞与评论。 */
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `moments` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`authorContactId` INTEGER, `text` TEXT NOT NULL, " +
+                        "`media` TEXT NOT NULL, `createdAt` INTEGER NOT NULL)",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `moment_likes` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`momentId` INTEGER NOT NULL, `authorContactId` INTEGER, `createdAt` INTEGER NOT NULL, " +
+                        "FOREIGN KEY(`momentId`) REFERENCES `moments`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_moment_likes_momentId` ON `moment_likes` (`momentId`)")
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_moment_likes_momentId_authorContactId` " +
+                        "ON `moment_likes` (`momentId`, `authorContactId`)",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `moment_comments` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`momentId` INTEGER NOT NULL, `authorContactId` INTEGER, " +
+                        "`text` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, " +
+                        "FOREIGN KEY(`momentId`) REFERENCES `moments`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_moment_comments_momentId` ON `moment_comments` (`momentId`)")
+            }
+        }
+
+        val MIGRATIONS: Array<Migration> =
+            arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
     }
 }
 

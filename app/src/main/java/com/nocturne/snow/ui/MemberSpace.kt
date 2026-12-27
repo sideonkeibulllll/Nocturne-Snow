@@ -81,6 +81,8 @@ fun MemberSpace(
     var pendingGroupHighlight by remember { mutableStateOf<Long?>(null) }
     var selfProfile by rememberSaveable { mutableStateOf(false) }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
+    // 朋友圈页（全屏，从「我」页入口滑入）
+    var momentsOpen by rememberSaveable { mutableStateOf(false) }
     var contactProfileId by rememberSaveable { mutableStateOf<Long?>(null) }
     var lastContactProfileId by remember { mutableStateOf<Long?>(null) }
     var panel by remember { mutableStateOf(false) }
@@ -164,11 +166,13 @@ fun MemberSpace(
                         vault = vault,
                         member = member,
                         members = members,
+                        store = store,
                         onOpenPanel = { requestPanel() },
                         onOpenProfile = { selfProfile = true },
                         onEditSelf = { editor = EditorRequest.EditMember(member) },
                         onNewMember = { editor = EditorRequest.NewMember },
                         onOpenSettings = { settingsOpen = true },
+                        onOpenMoments = { momentsOpen = true },
                     )
                 }
             }
@@ -342,6 +346,20 @@ fun MemberSpace(
             vault = vault,
             member = member,
             onBack = { settingsOpen = false },
+        )
+    }
+
+    // 朋友圈页：从「我」页入口滑入，盖住标签页
+    AnimatedVisibility(
+        visible = momentsOpen,
+        enter = slideInHorizontally(tween(380, easing = QEase.emphasized)) { it } + fadeIn(tween(200)),
+        exit = slideOutHorizontally(tween(220, easing = QEase.accel)) { it } + fadeOut(tween(160)),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        MomentsScreen(
+            member = member,
+            store = store,
+            onBack = { momentsOpen = false },
         )
     }
 

@@ -78,6 +78,7 @@ class MemberStore(
     private val groups = db.groupDao()
     private val polls = db.pollDao()
     private val stickers = db.stickerDao()
+    private val moments = db.momentDao()
 
     fun observeContacts(): Flow<List<Contact>> = contacts.observeAll()
     fun observeConversations(): Flow<List<ConversationRow>> = conversations.observeAll()
@@ -786,6 +787,126 @@ class MemberStore(
         target.parentFile?.mkdirs()
         if (!target.exists()) source.copyTo(target, overwrite = true)
         return relative
+    }
+
+    /* ------------------------------------------------------------------ 朋友圈 */
+
+    /** 观察当前成员世界里的全部动态（时间倒序），每条带按时间排列的点赞与评论。 */
+    fun observeMoments(): Flow<List<MomentView>> = combine(
+        moments.observeAll(),
+        moments.observeLikes(),
+        moments.observeComments(),
+    ) { list, likes, comments ->
+        val likesBy = likes.groupBy { it.momentId }
+        val commentsBy = comments.groupBy { it.momentId }
+        list.map { moment ->
+            MomentView(
+                moment = moment,
+                likes = likesBy[moment.id].orEmpty(),
+                comments = commentsBy[moment.id].orEmpty(),
+            )
+        }
+    }
+
+    /** 当前成员世界里的真实动态数。 */
+    fun observeMomentCount(): Flow<Int> = moments.observeCount()
+
+    /**
+     * 发布一条动态：正文可空、图片最多 9 张；两者不能同时为空。
+     * 图片从临时文件复制进当前成员的媒体目录；联系人作者必须仍在通讯录里。
+     * @return 新动态 id；校验失败或写入失败时返回 null。
+     */
+    suspend fun publishMoment(authorContactId: Long?, text: String, imageFiles: List<File>): Long? {
+        val cleanText = text.trim()
+        val files = imageFiles.take(Moment.MAX_MEDIA)
+        if (cleanText.isEmpty() && files.isEmpty()) return null
+        val copied = mutableListOf<String>()
+        var id = 0L
+        try {
+            db.withTransaction {
+                if (authorContactId != null && contacts.byId(authorContactId) == null) return@withTransaction
+                val names = files.map { source ->
+                    mediaDir.mkdirs()
+                    val name = "${UUID.randomUUID()}.jpg"
+                    source.copyTo(File(mediaDir, name), overwrite = true)
+                    copied += name
+                    name
+                }
+                id = moments.insert(
+                    Moment(
+                        authorContactId = authorContactId,
+                        text = cleanText,
+                        media = names.joinToString("\n"),
+                        createdAt = System.currentTimeMillis(),
+                    ),
+                )
+            }
+        } catch (e: Exception) {
+            copied.forEach { File(mediaDir, it).delete() }
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            return null
+        }
+        if (id <= 0L) {
+            copied.forEach { File(mediaDir, it).delete() }
+            return null
+        }
+        return id
+    }
+
+    /** 删除一条动态：点赞与评论靠外键级联删除，关联图片文件也从媒体目录一并删掉。 */
+    suspend fun deleteMoment(momentId: Long) {
+        val media = moments.mediaOf(momentId)?.let { splitMomentMedia(it) } ?: emptyList()
+        db.withTransaction { moments.delete(momentId) }
+        deleteMedia(media)
+    }
+
+    /**
+     * 切换某身份对某条动态的赞：已赞则取消，未赞则新增。
+     * 「我」= null 由代码层先查再写，避免 SQLite 唯一索引对 NULL 不生效导致重复。
+     * @return true 表示切换后处于已赞状态；false 表示未赞或动态已不存在。
+     */
+    suspend fun toggleMomentLike(momentId: Long, authorContactId: Long?): Boolean {
+        var liked = false
+        db.withTransaction {
+            if (moments.byId(momentId) == null) return@withTransaction
+            if (moments.hasLike(momentId, authorContactId)) {
+                moments.deleteLike(momentId, authorContactId)
+            } else {
+                val rowId = moments.insertLike(
+                    MomentLike(
+                        momentId = momentId,
+                        authorContactId = authorContactId,
+                        createdAt = System.currentTimeMillis(),
+                    ),
+                )
+                liked = rowId > 0L
+            }
+        }
+        return liked
+    }
+
+    /** 以某身份给某条动态加评论：内容去空白后不能为空，作者联系人必须仍在。 */
+    suspend fun addMomentComment(momentId: Long, authorContactId: Long?, text: String): Long? {
+        val clean = text.trim()
+        if (clean.isEmpty()) return null
+        var id = 0L
+        db.withTransaction {
+            if (moments.byId(momentId) == null) return@withTransaction
+            if (authorContactId != null && contacts.byId(authorContactId) == null) return@withTransaction
+            id = moments.insertComment(
+                MomentComment(
+                    momentId = momentId,
+                    authorContactId = authorContactId,
+                    text = clean,
+                    createdAt = System.currentTimeMillis(),
+                ),
+            )
+        }
+        return if (id > 0L) id else null
+    }
+
+    suspend fun deleteMomentComment(commentId: Long) {
+        db.withTransaction { moments.deleteComment(commentId) }
     }
 
     /* ------------------------------------------------------------------ 消息搜索 */

@@ -117,6 +117,15 @@ object QIcons {
         )
     }
     val download: ImageVector by lazy { qIcon("download", "M12,4 V15", "M7,10.5 L12,15.5 L17,10.5", "M4.5,19.5 H19.5") }
+    /** 朋友圈：一张带山与太阳的相片。 */
+    val moments: ImageVector by lazy {
+        qIcon(
+            "moments",
+            "M5,5.5 H19 C19.8,5.5 20.5,6.2 20.5,7 V17 C20.5,17.8 19.8,18.5 19,18.5 H5 C4.2,18.5 3.5,17.8 3.5,17 V7 C3.5,6.2 4.2,5.5 5,5.5 Z",
+            "M4,16 L9,11.5 L13,15 L16,12.5 L20.5,16.5",
+            fills = listOf("M15.8,7.4 A1.4,1.4 0 1,0 15.8,10.2 A1.4,1.4 0 1,0 15.8,7.4 Z"),
+        )
+    }
     val copy: ImageVector by lazy {
         qIcon(
             "copy",
