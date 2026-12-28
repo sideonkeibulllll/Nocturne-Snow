@@ -1,6 +1,7 @@
 package com.nocturne.snow.ui
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -348,6 +349,20 @@ fun GroupChatScreen(
         }
     }
 
+    // 原生文件管理器选任意文件（*/*）：拿到 Uri 后尽快复制进成员媒体目录，并尽量保留持久读权限供重试
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                val name = fileNameOf(context, uri)
+                val ok = vault.sendGroupFile(groupId, speakerState.value, uri, name)
+                if (!ok) toast("这个文件没有发出去，点气泡上的重发再试一次")
+            }
+        }
+    }
+
     val stickerPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) {
             scope.launch {
@@ -628,7 +643,12 @@ fun GroupChatScreen(
                                 canRetry = !readOnly,
                                 onRetry = {
                                     scope.launch {
-                                        if (!vault.retryGroupImage(message.id)) toast("还是没有发出去")
+                                        val ok = if (message.kind == Message.KIND_FILE) {
+                                            vault.retryGroupFile(message.id)
+                                        } else {
+                                            vault.retryGroupImage(message.id)
+                                        }
+                                        if (!ok) toast("还是没有发出去")
                                     }
                                 },
                                 onOpenImage = { viewer = it },
@@ -824,14 +844,27 @@ fun GroupChatScreen(
                                 },
                             placeholder = if (speaker != null) "以 $speakerName 的身份说话…" else "说点什么…",
                             leading = {
-                                QIconButton(
-                                    QIcons.camera,
-                                    { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                                    contentDescription = "发送图片",
-                                    size = 32.dp,
-                                    iconSize = 18.dp,
-                                    tint = q.inkSoft,
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    QIconButton(
+                                        QIcons.camera,
+                                        { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                                        contentDescription = "发送图片",
+                                        size = 32.dp,
+                                        iconSize = 18.dp,
+                                        tint = q.inkSoft,
+                                    )
+                                    QIconButton(
+                                        QIcons.file,
+                                        { filePicker.launch(arrayOf("*/*")) },
+                                        contentDescription = "发送文件",
+                                        size = 32.dp,
+                                        iconSize = 18.dp,
+                                        tint = q.inkSoft,
+                                    )
+                                }
                             },
                             trailing = if (text.isNotEmpty()) {
                                 {
@@ -1390,6 +1423,15 @@ private fun GroupBubble(
                 when (message.kind) {
                     Message.KIND_IMAGE -> GroupImageBody(message, store, fromMe, canRetry, onRetry, onOpenImage)
                     Message.KIND_VOICE -> GroupVoiceBody(message, store, player, onPlayError)
+                    Message.KIND_FILE -> FileBubble(
+                        fileName = message.text,
+                        media = message.media,
+                        status = message.status,
+                        fromMe = fromMe,
+                        store = store,
+                        canRetry = canRetry,
+                        onRetry = onRetry,
+                    )
                     Message.KIND_STICKER -> StickerBubbleArt(
                         text = message.text,
                         media = message.media,

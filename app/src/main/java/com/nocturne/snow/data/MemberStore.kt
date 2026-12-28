@@ -45,12 +45,13 @@ data class SearchMessage(
     val createdAt: Long,
     val archived: Boolean = false,
 ) {
-    /** 结果里展示与匹配的片段：文字原文，图片/语音/表情按会话预览文案。 */
+    /** 结果里展示与匹配的片段：文字原文，图片/语音/表情/文件按会话预览文案。 */
     val previewText: String
         get() = when (kind) {
             Message.KIND_IMAGE -> "[图片]"
             Message.KIND_VOICE -> "[语音] ${(durationMs + 999) / 1000}″"
             Message.KIND_STICKER -> "[表情]"
+            Message.KIND_FILE -> "[文件] $text"
             else -> text
         }
 }
@@ -293,6 +294,37 @@ class MemberStore(
         return id
     }
 
+    /**
+     * 先登记一条「发送中」的文件占位消息，落盘后由 [finalize] 补全：
+     * `text` 存原始文件名（展示与重试都要用），`media` 暂存系统文件选择器返回的 Uri 字符串。
+     */
+    suspend fun insertFilePending(
+        conversationId: Long,
+        senderContactId: Long?,
+        displayName: String,
+        uri: String,
+        createdAt: Long,
+    ): Long {
+        var id = 0L
+        db.withTransaction {
+            id = messages.insert(
+                Message(
+                    conversationId = conversationId,
+                    senderContactId = senderContactId,
+                    kind = Message.KIND_FILE,
+                    text = displayName,
+                    media = uri,
+                    createdAt = createdAt,
+                    status = Message.STATUS_SENDING,
+                ),
+            )
+            conversations.byId(conversationId)?.let {
+                conversations.update(it.copy(lastText = "[文件] $displayName", lastAt = createdAt))
+            }
+        }
+        return id
+    }
+
     /** 把临时文件搬进这位成员的媒体目录，返回文件名。 */
     private fun houseFile(source: File, ext: String): String {
         mediaDir.mkdirs()
@@ -327,6 +359,7 @@ class MemberStore(
     private fun mediaNameOf(content: Content): String? = when (content) {
         is Content.Image -> houseFile(content.file, "jpg")
         is Content.Voice -> houseFile(content.file, "m4a")
+        is Content.File -> houseFile(content.file, safeFileExtension(content.name))
         is Content.Sticker -> content.file?.let { houseSticker(it) }
         is Content.Text -> null
     }
@@ -335,11 +368,13 @@ class MemberStore(
         is Content.Text -> Message.KIND_TEXT
         is Content.Image -> Message.KIND_IMAGE
         is Content.Voice -> Message.KIND_VOICE
+        is Content.File -> Message.KIND_FILE
         is Content.Sticker -> Message.KIND_STICKER
     }
 
     private fun textOf(content: Content): String = when (content) {
         is Content.Text -> content.text
+        is Content.File -> content.name
         is Content.Sticker -> content.builtinId?.let { Content.builtinStickerText(it) } ?: ""
         else -> ""
     }
@@ -374,6 +409,7 @@ class MemberStore(
                 Message.KIND_IMAGE -> "[图片]"
                 Message.KIND_VOICE -> "[语音] ${(durationMs + 999) / 1000}″"
                 Message.KIND_STICKER -> "[表情]"
+                Message.KIND_FILE -> "[文件] ${m.text}"
                 else -> m.text
             }
             conversations.byId(m.conversationId)?.let { conversations.update(it.copy(lastText = preview, lastAt = createdAt)) }
@@ -427,6 +463,7 @@ class MemberStore(
                 Message.KIND_IMAGE -> "[图片]"
                 Message.KIND_VOICE -> "[语音] ${(durationMs + 999) / 1000}″"
                 Message.KIND_STICKER -> "[表情]"
+                Message.KIND_FILE -> "[文件] $text"
                 else -> text
             }
             conversations.byId(conversationId)?.let {
@@ -1023,6 +1060,7 @@ class MemberStore(
         Message.KIND_IMAGE -> "[图片]"
         Message.KIND_VOICE -> "[语音]"
         Message.KIND_STICKER -> "[表情]"
+        Message.KIND_FILE -> "[文件] $text"
         else -> text
     }
 
@@ -1097,6 +1135,41 @@ class MemberStore(
             )
             val who = speakerLabel(senderContactId)
             groups.byId(groupId)?.let { groups.update(it.copy(lastText = "$who：…", lastAt = createdAt)) }
+        }
+        return id
+    }
+
+    /**
+     * 群聊文件先登记「发送中」占位，落盘后由 [finalizeGroup] 补全：
+     * `text` 存原始文件名，`media` 暂存系统文件选择器返回的 Uri 字符串；群预览为 `发言人：[文件] 名称`。
+     */
+    suspend fun insertGroupFilePending(
+        groupId: Long,
+        senderContactId: Long?,
+        displayName: String,
+        uri: String,
+        createdAt: Long,
+    ): Long {
+        var id = 0L
+        db.withTransaction {
+            val sender = senderContactId?.let { contacts.byId(it) }
+            id = groups.insertMessage(
+                GroupMessage(
+                    groupId = groupId,
+                    senderContactId = senderContactId,
+                    kind = Message.KIND_FILE,
+                    text = displayName,
+                    media = uri,
+                    createdAt = createdAt,
+                    status = Message.STATUS_SENDING,
+                    senderName = sender?.name ?: "",
+                    senderTint = sender?.tint ?: "",
+                ),
+            )
+            val who = speakerLabel(senderContactId)
+            groups.byId(groupId)?.let {
+                groups.update(it.copy(lastText = "$who：[文件] $displayName", lastAt = createdAt))
+            }
         }
         return id
     }
@@ -1429,6 +1502,7 @@ class MemberStore(
             Message.KIND_IMAGE,
             Message.KIND_VOICE,
             Message.KIND_STICKER,
+            Message.KIND_FILE,
         )
     }
 }

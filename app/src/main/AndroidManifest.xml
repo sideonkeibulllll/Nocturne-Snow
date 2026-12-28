@@ -51,6 +51,17 @@
         <receiver
             android:name=".data.AiAlarmReceiver"
             android:exported="false" />
+
+        <!-- 文件消息点击后用系统查看器打开：只对成员媒体目录临时授予只读 Uri 权限 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 
 </manifest>

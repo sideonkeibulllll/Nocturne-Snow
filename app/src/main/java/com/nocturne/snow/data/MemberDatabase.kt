@@ -80,14 +80,14 @@ data class Message(
     val conversationId: Long,
     /** null 表示是「我」发的；否则是对话里的那位联系人发的。 */
     val senderContactId: Long?,
-    /** TEXT / IMAGE / VOICE / STICKER */
+    /** TEXT / IMAGE / VOICE / STICKER / FILE */
     val kind: String,
     val text: String = "",
-    /** 媒体文件名（相对这位成员的媒体目录；自定义表情是 `stickers/<文件名>`）。 */
+    /** 媒体文件名（相对这位成员的媒体目录；自定义表情是 `stickers/<文件名>`）。文件消息落盘前暂存文件 Uri。 */
     val media: String? = null,
     val durationMs: Int = 0,
     val createdAt: Long,
-    /** SENDING / SENT / FAILED。图片在落盘期间会短暂处于 SENDING。 */
+    /** SENDING / SENT / FAILED。图片与文件在落盘期间会短暂处于 SENDING。 */
     val status: String = STATUS_SENT,
     /** AI 引用回复时，第一条气泡上方显示的对方原话摘要；空字符串表示不引用。 */
     @ColumnInfo(defaultValue = "''") val quoteText: String = "",
@@ -101,6 +101,7 @@ data class Message(
         const val KIND_IMAGE = "IMAGE"
         const val KIND_VOICE = "VOICE"
         const val KIND_STICKER = "STICKER"
+        const val KIND_FILE = "FILE"
 
         const val STATUS_SENDING = "SENDING"
         const val STATUS_SENT = "SENT"
@@ -186,7 +187,7 @@ data class GroupMessage(
     val groupId: Long,
     /** null 表示是「我」发的；否则是群内某位联系人发的；[EXTERNAL_SENDER] 表示镜像来的外部普通联系人。 */
     val senderContactId: Long?,
-    /** TEXT / IMAGE / VOICE / STICKER */
+    /** TEXT / IMAGE / VOICE / STICKER / FILE */
     val kind: String,
     val text: String = "",
     val media: String? = null,
@@ -812,7 +813,8 @@ interface MessageDao {
             "(m.kind = 'TEXT' AND m.text LIKE :pattern ESCAPE '\\') OR " +
             "(m.kind = 'IMAGE' AND '[图片]' LIKE :pattern ESCAPE '\\') OR " +
             "(m.kind = 'VOICE' AND ('[语音] ' || ((m.durationMs + 999) / 1000) || '″') LIKE :pattern ESCAPE '\\') OR " +
-            "(m.kind = 'STICKER' AND '[表情]' LIKE :pattern ESCAPE '\\')) " +
+            "(m.kind = 'STICKER' AND '[表情]' LIKE :pattern ESCAPE '\\') OR " +
+            "(m.kind = 'FILE' AND ('[文件] ' || m.text) LIKE :pattern ESCAPE '\\')) " +
             "ORDER BY m.createdAt DESC, m.id DESC LIMIT :limit",
     )
     suspend fun search(pattern: String?, kind: String?, limit: Int): List<PrivateMessageSearchRow>
@@ -940,7 +942,8 @@ interface GroupDao {
             "(gm.kind = 'TEXT' AND gm.text LIKE :pattern ESCAPE '\\') OR " +
             "(gm.kind = 'IMAGE' AND '[图片]' LIKE :pattern ESCAPE '\\') OR " +
             "(gm.kind = 'VOICE' AND ('[语音] ' || ((gm.durationMs + 999) / 1000) || '″') LIKE :pattern ESCAPE '\\') OR " +
-            "(gm.kind = 'STICKER' AND '[表情]' LIKE :pattern ESCAPE '\\')) " +
+            "(gm.kind = 'STICKER' AND '[表情]' LIKE :pattern ESCAPE '\\') OR " +
+            "(gm.kind = 'FILE' AND ('[文件] ' || gm.text) LIKE :pattern ESCAPE '\\')) " +
             "ORDER BY gm.createdAt DESC, gm.id DESC LIMIT :limit",
     )
     suspend fun searchMessages(pattern: String?, kind: String?, limit: Int): List<GroupMessageSearchRow>
@@ -1415,20 +1418,27 @@ abstract class MemberDatabase : RoomDatabase() {
 /** 一次要发出去的内容；媒体文件此时还在临时目录，入库时才搬进成员自己的媒体目录。 */
 sealed class Content {
     data class Text(val text: String) : Content()
-    data class Image(val file: File) : Content()
-    data class Voice(val file: File, val durationMs: Int) : Content()
+    data class Image(val file: java.io.File) : Content()
+    data class Voice(val file: java.io.File, val durationMs: Int) : Content()
+
+    /**
+     * 任意文件：落库时 `text = 原始文件名`、`media = 成员媒体目录里的文件名`。
+     * 文件名只用于展示，落盘文件名是随机 UUID + 从 [name] 清洗出的扩展名。
+     */
+    data class File(val file: java.io.File, val name: String) : Content()
 
     /**
      * 表情：内置表情只带 [builtinId]（落库为 `text = "builtin:<id>"`、`media = null`）；
      * 自定义表情带 [file]（成员媒体目录 stickers/ 下的图片，落库为 `media = "stickers/<文件名>"`、`text = ""`）。
      */
-    data class Sticker(val builtinId: String? = null, val file: File? = null) : Content()
+    data class Sticker(val builtinId: String? = null, val file: java.io.File? = null) : Content()
 
     /** 会话列表里的预览文案。 */
     fun preview(): String = when (this) {
         is Text -> text
         is Image -> "[图片]"
         is Voice -> "[语音] ${(durationMs + 999) / 1000}″"
+        is File -> "[文件] $name"
         is Sticker -> "[表情]"
     }
 
@@ -1443,4 +1453,18 @@ sealed class Content {
             return text.removePrefix(STICKER_BUILTIN_PREFIX).ifEmpty { null }
         }
     }
+}
+
+/**
+ * 从原始文件名里取出可安全用作落盘扩展名的部分：只保留 ASCII 字母数字并转小写，
+ * 最多 10 位；没有可用扩展名时退回 `bin`。
+ */
+fun safeFileExtension(name: String): String {
+    val raw = name.substringAfterLast('.', "")
+    val cleaned = buildString {
+        raw.forEach { ch ->
+            if (ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9') append(ch.lowercaseChar())
+        }
+    }
+    return cleaned.take(10).ifEmpty { "bin" }
 }

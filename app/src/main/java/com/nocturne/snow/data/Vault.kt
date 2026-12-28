@@ -25,6 +25,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.security.MessageDigest
 import java.util.UUID
 
@@ -1078,6 +1080,77 @@ class Vault(context: Context) {
         }
     }
 
+    /**
+     * 发送任意文件：先登记一条「发送中」占位（text 存原始文件名、media 暂存 Uri），
+     * 再把系统文件选择器返回的内容流式复制进成员媒体目录、补全并镜像；失败留下可重发的失败消息。
+     * 对方成员已被请离时只留下失败消息，不镜像、不成功返回。
+     * @return true 表示文件已成功发出。
+     */
+    suspend fun sendFile(conversationId: Long, speakAs: Long?, uri: Uri, displayName: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val store = _store.value ?: return@withContext false
+            val now = System.currentTimeMillis()
+            val name = cleanFileName(displayName)
+            val pending = store.insertFilePending(conversationId, speakAs, name, uri.toString(), now)
+            finishFile(store, pending)
+        }
+
+    /** 重发一条失败的文件消息：沿用消息里保存的 Uri 与原始文件名重新复制落盘。 */
+    suspend fun retryFile(messageId: Long): Boolean = withContext(Dispatchers.IO) {
+        val store = _store.value ?: return@withContext false
+        finishFile(store, messageId)
+    }
+
+    private suspend fun finishFile(store: MemberStore, messageId: Long): Boolean {
+        var temp: File? = null
+        return try {
+            val pending = store.message(messageId) ?: return false
+            if (isDepartedConversation(store, pending.conversationId)) {
+                store.markFailed(messageId)
+                return false
+            }
+            val uri = Uri.parse(pending.media ?: throw IOException("缺少文件地址"))
+            val name = pending.text.ifBlank { "文件" }
+            val copied = copyUriToTemp(uri)
+            temp = copied
+            store.finalize(messageId, Content.File(copied, name), System.currentTimeMillis())
+            val sent = store.message(messageId) ?: return false
+            mirror(store, sent)
+            if (sent.senderContactId == null) {
+                memberDao.byId(store.memberId)?.let { owner -> ai.onHumanMessage(owner, store, sent) }
+            }
+            true
+        } catch (e: Exception) {
+            runCatching { temp?.delete() }
+            store.markFailed(messageId)
+            false
+        }
+    }
+
+    /** 把文件 Uri 的内容流式复制到 cacheDir 临时文件（256KB 缓冲）；失败时清理临时文件。 */
+    private fun copyUriToTemp(uri: Uri): File {
+        val input = app.contentResolver.openInputStream(uri) ?: throw IOException("无法读取这个文件")
+        val temp = File(app.cacheDir, "file_${UUID.randomUUID()}.tmp")
+        try {
+            input.use { src ->
+                FileOutputStream(temp).use { out ->
+                    val buffer = ByteArray(256 * 1024)
+                    while (true) {
+                        val read = src.read(buffer)
+                        if (read < 0) break
+                        out.write(buffer, 0, read)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            runCatching { temp.delete() }
+            throw e
+        }
+        return temp
+    }
+
+    private fun cleanFileName(displayName: String): String = displayName.trim().ifBlank { "文件" }
+
     /* ------------------------------------------------------------------ 自定义表情 */
 
     /**
@@ -1214,6 +1287,52 @@ class Vault(context: Context) {
             }
             true
         } catch (e: Exception) {
+            store.markGroupFailed(messageId)
+            false
+        }
+    }
+
+    /** 群聊发送任意文件：占位 → 流式复制落盘 → finalizeGroup → 跨成员镜像，并触发群 AI 钩子。 */
+    suspend fun sendGroupFile(groupId: Long, speakAs: Long?, uri: Uri, displayName: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val store = _store.value ?: return@withContext false
+            val name = cleanFileName(displayName)
+            val pending = store.insertGroupFilePending(
+                groupId,
+                speakAs,
+                name,
+                uri.toString(),
+                System.currentTimeMillis(),
+            )
+            finishGroupFile(store, pending)
+        }
+
+    /** 重发一条失败的群文件消息。 */
+    suspend fun retryGroupFile(messageId: Long): Boolean = withContext(Dispatchers.IO) {
+        val store = _store.value ?: return@withContext false
+        finishGroupFile(store, messageId)
+    }
+
+    private suspend fun finishGroupFile(store: MemberStore, messageId: Long): Boolean {
+        var temp: File? = null
+        return try {
+            val pending = store.groupMessage(messageId) ?: return false
+            val uri = Uri.parse(pending.media ?: throw IOException("缺少文件地址"))
+            val name = pending.text.ifBlank { "文件" }
+            val copied = copyUriToTemp(uri)
+            temp = copied
+            store.finalizeGroup(messageId, Content.File(copied, name), System.currentTimeMillis())
+            val sent = store.groupMessage(messageId) ?: return false
+            runCatching { mirrorGroupMessage(store, pending.groupId, sent) }
+                .onFailure { Log.w(TAG, "mirror group file failed", it) }
+            val owner = _active.value ?: memberDao.byId(store.memberId)
+            if (owner != null) {
+                runCatching { ai.onGroupMessage(owner, store, pending.groupId, sent) }
+                    .onFailure { Log.w(TAG, "ai onGroupMessage file failed", it) }
+            }
+            true
+        } catch (e: Exception) {
+            runCatching { temp?.delete() }
             store.markGroupFailed(messageId)
             false
         }
@@ -1484,6 +1603,7 @@ class Vault(context: Context) {
         Message.KIND_IMAGE -> "[图片]"
         Message.KIND_VOICE -> "[语音]"
         Message.KIND_STICKER -> "[表情]"
+        Message.KIND_FILE -> "[文件] $text"
         else -> text
     }
 

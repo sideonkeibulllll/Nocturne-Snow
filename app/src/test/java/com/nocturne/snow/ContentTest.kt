@@ -14,6 +14,7 @@ class ContentTest {
         assertEquals("[图片]", Content.Image(File("a.jpg")).preview())
         assertEquals("[语音] 3″", Content.Voice(File("a.m4a"), 2500).preview())
         assertEquals("[语音] 1″", Content.Voice(File("a.m4a"), 1).preview())
+        assertEquals("[文件] 报告.pdf", Content.File(File("a.bin"), "报告.pdf").preview())
         assertEquals("[表情]", Content.Sticker(builtinId = "moon").preview())
         assertEquals("[表情]", Content.Sticker(file = File("stickers/a.jpg")).preview())
     }

@@ -66,6 +66,7 @@ private val SEARCH_FILTERS: List<Pair<String?, String>> = listOf(
     Message.KIND_IMAGE to "图片",
     Message.KIND_VOICE to "语音",
     Message.KIND_STICKER to "表情",
+    Message.KIND_FILE to "文件",
 )
 
 @Composable

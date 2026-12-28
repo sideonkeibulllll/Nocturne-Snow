@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  文件消息用系统查看器打开时经 FileProvider 临时授权的路径：
+  只暴露成员各自的媒体目录 filesDir/members/<id>/media/，不暴露数据库与其他私有文件。
+-->
+<paths>
+    <files-path name="members" path="members/" />
+</paths>

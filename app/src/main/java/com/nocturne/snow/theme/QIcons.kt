@@ -127,6 +127,16 @@ object QIcons {
         )
     }
     val download: ImageVector by lazy { qIcon("download", "M12,4 V15", "M7,10.5 L12,15.5 L17,10.5", "M4.5,19.5 H19.5") }
+    /** 文件：一张折角的文档，两道横线代表正文。 */
+    val file: ImageVector by lazy {
+        qIcon(
+            "file",
+            "M6,3.5 H14 L19,8.5 V19.5 C19,20.3 18.3,21 17.5,21 H6 C5.2,21 4.5,20.3 4.5,19.5 V5 C4.5,4.2 5.2,3.5 6,3.5 Z",
+            "M14,3.5 V8.5 H19",
+            "M8.5,13 H15",
+            "M8.5,16.5 H13",
+        )
+    }
     /** 朋友圈：一张带山与太阳的相片。 */
     val moments: ImageVector by lazy {
         qIcon(
