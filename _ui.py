@@ -5,7 +5,7 @@
 自动选择设备：优先真机（非 emulator），也可用环境变量 ANDROID_SERIAL 或 --serial 指定。
 
 常用：
-  python _ui.py install                      安装最新 debug APK
+  python _ui.py install                      安装最新 APK（优先 release，其次 debug）
   python _ui.py launch                       重启并打开应用
   python _ui.py nodes [--all]                列出可交互/带文字节点（默认只列有 text/desc 的）
   python _ui.py tap <文字或描述> [--index N]  精确匹配点击（找不到再尝试包含匹配）
@@ -198,7 +198,11 @@ def main():
         sys.exit(1)
 
     if args.cmd == "install":
-        print(adb("install", "-r", r"app\build\outputs\apk\debug\app-debug.apk", timeout=120))
+        apk = r"app\build\outputs\apk\release\app-release.apk"
+        if not os.path.isfile(apk):
+            apk = r"app\build\outputs\apk\debug\app-debug.apk"
+        print("install", apk)
+        print(adb("install", "-r", apk, timeout=120))
     elif args.cmd == "launch":
         adb("shell", "am", "force-stop", APP)
         adb("shell", "am", "start", "-n", ACTIVITY)
