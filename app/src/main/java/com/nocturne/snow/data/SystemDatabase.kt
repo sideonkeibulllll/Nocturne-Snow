@@ -122,8 +122,9 @@ interface KeptMessageDao {
         AiService::class, AiProfile::class, AiPendingRound::class,
         AiMemory::class, AiExpression::class, AiAffection::class, AiAffectionLog::class,
         AiRelationState::class, AiScheduledMessage::class, AiGroupState::class,
+        AiMcpSetting::class, AiMcpLog::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = false,
 )
 abstract class SystemDatabase : RoomDatabase() {
@@ -140,6 +141,8 @@ abstract class SystemDatabase : RoomDatabase() {
     abstract fun aiRelationStateDao(): AiRelationStateDao
     abstract fun aiScheduledMessageDao(): AiScheduledMessageDao
     abstract fun aiGroupStateDao(): AiGroupStateDao
+    abstract fun aiMcpSettingDao(): AiMcpSettingDao
+    abstract fun aiMcpLogDao(): AiMcpLogDao
 
     companion object {
         /** 版本 1 → 2：成员增加账号密码哈希与管理员标记，首位成员（最早住进来的）成为管理员。 */
@@ -358,6 +361,31 @@ abstract class SystemDatabase : RoomDatabase() {
                         "FOREIGN KEY(`aiMemberId`) REFERENCES `members`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
                 )
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_group_state_groupSyncKey` ON `ai_group_state` (`groupSyncKey`)")
+            }
+        }
+
+        /**
+         * 版本 7 → 8：AI 工作区与看图。ai_profiles 增加 visionEnabled（默认 1），
+         * 新增 ai_mcp_settings（每位 AI 的应用启停）与 ai_mcp_logs（最近工具调用记录）两张表。
+         * 只加列建表，不动旧配置、旧对话与旧成员数据。
+         */
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `ai_profiles` ADD COLUMN `visionEnabled` INTEGER NOT NULL DEFAULT 1")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `ai_mcp_settings` (" +
+                        "`aiMemberId` INTEGER NOT NULL, `serverId` TEXT NOT NULL, `enabled` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`aiMemberId`, `serverId`), " +
+                        "FOREIGN KEY(`aiMemberId`) REFERENCES `members`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `ai_mcp_logs` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`aiMemberId` INTEGER NOT NULL, `serverId` TEXT NOT NULL, `toolName` TEXT NOT NULL, " +
+                        "`argsSummary` TEXT NOT NULL, `resultSummary` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, " +
+                        "FOREIGN KEY(`aiMemberId`) REFERENCES `members`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_mcp_logs_aiMemberId` ON `ai_mcp_logs` (`aiMemberId`)")
             }
         }
     }

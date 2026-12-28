@@ -52,6 +52,7 @@ class Vault(context: Context) {
             SystemDatabase.MIGRATION_4_5,
             SystemDatabase.MIGRATION_5_6,
             SystemDatabase.MIGRATION_6_7,
+            SystemDatabase.MIGRATION_7_8,
         )
         .build()
     internal val memberDao = systemDb.memberDao()
@@ -67,6 +68,8 @@ class Vault(context: Context) {
     internal val aiRelationStateDao = systemDb.aiRelationStateDao()
     internal val aiScheduledMessageDao = systemDb.aiScheduledMessageDao()
     internal val aiGroupStateDao = systemDb.aiGroupStateDao()
+    internal val aiMcpSettingDao = systemDb.aiMcpSettingDao()
+    internal val aiMcpLogDao = systemDb.aiMcpLogDao()
     private val momentMigrationLock = Mutex()
     private val aiCreateLock = Mutex()
 
@@ -173,6 +176,12 @@ class Vault(context: Context) {
     }
 
     internal fun appContext(): Context = app
+
+    /** AI 专属文件柜根目录：filesDir/ai_workspace/<aiMemberId>/。 */
+    fun aiWorkspaceRoot(memberId: Long): File = AiFileWorkspace.root(app.filesDir, memberId)
+
+    /** AI 表情引用/看图用的临时目录（cacheDir/ai_refs）。 */
+    internal fun aiRefsCacheDir(): File = File(app.cacheDir, "ai_refs").apply { mkdirs() }
 
     suspend fun awaitReadyOrNull(): Boolean = withTimeoutOrNull(9000L) {
         phase.first { it != Phase.Loading }

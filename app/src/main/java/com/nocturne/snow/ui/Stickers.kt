@@ -46,9 +46,16 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.nocturne.snow.data.BuiltinSticker
+import com.nocturne.snow.data.BuiltinStickers
 import com.nocturne.snow.data.Content
 import com.nocturne.snow.data.MemberStore
+import com.nocturne.snow.data.PathCmd
 import com.nocturne.snow.data.Sticker
+import com.nocturne.snow.data.StickerArt
+import com.nocturne.snow.data.StickerInk
+import com.nocturne.snow.data.StickerOp
+import com.nocturne.snow.data.builtinSticker
 import com.nocturne.snow.theme.InkBlack
 import com.nocturne.snow.theme.LocalQ
 import com.nocturne.snow.theme.QColors
@@ -59,28 +66,9 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /* ----------------------------------------------------------------------------
- * 内置表情：青岚风格，全部用 Compose Canvas 手绘（不用 emoji 字符、不联网、不依赖外部素材）
+ * 内置表情：青岚风格，图形描述在 data/StickerArt.kt 里（Compose 与 Bitmap 共用同一份指令）
  * 面板与消息渲染共用同一套定义与绘制函数。
  * ------------------------------------------------------------------------- */
-
-/** 一个内置表情：id 落进消息的 `text = "builtin:<id>"`，name 是显示名，accent 取 ACCENTS 里的强调色。 */
-data class BuiltinSticker(val id: String, val name: String, val accent: String)
-
-val BuiltinStickers: List<BuiltinSticker> = listOf(
-    BuiltinSticker("moon", "月", "dianqing"),
-    BuiltinSticker("snow", "雪", "qinglan"),
-    BuiltinSticker("tea", "茶", "jingui"),
-    BuiltinSticker("lamp", "灯", "zhusha"),
-    BuiltinSticker("sleepy", "困", "zitan"),
-    BuiltinSticker("wind", "风", "qinglan"),
-    BuiltinSticker("quiet", "静", "songyan"),
-    BuiltinSticker("night", "晚安", "dianqing"),
-    BuiltinSticker("rain", "雨", "dianqing"),
-    BuiltinSticker("miss", "念", "zhusha"),
-)
-
-fun builtinSticker(id: String?): BuiltinSticker? =
-    if (id == null) null else BuiltinStickers.firstOrNull { it.id == id }
 
 /** 画一个内置表情：圆角小卡片 + 手绘图形 + 主题字，颜色全部来自 LocalQ 与 ACCENTS，深浅色都清楚。 */
 @Composable
@@ -103,7 +91,7 @@ internal fun BuiltinStickerArt(sticker: BuiltinSticker, modifier: Modifier = Mod
         val unit = maxWidth
         val density = LocalDensity.current
         Canvas(Modifier.fillMaxSize()) {
-            drawStickerMotif(sticker.id, seed, ink, tile, q)
+            drawStickerOps(StickerArt.ops(sticker.id), seed, ink, tile, q.warning)
         }
         Text(
             sticker.name,
@@ -119,209 +107,70 @@ internal fun BuiltinStickerArt(sticker: BuiltinSticker, modifier: Modifier = Mod
     }
 }
 
-private fun DrawScope.drawStickerMotif(id: String, seed: Color, ink: Color, tile: Color, q: QColors) {
+/** 把 data/StickerArt.kt 里的归一化图形指令画到 Compose Canvas 上。 */
+private fun DrawScope.drawStickerOps(ops: List<StickerOp>, seed: Color, ink: Color, tile: Color, warning: Color) {
+    val w = size.width
+    val h = size.height
     val u = size.minDimension
-    val cx = size.width / 2f
-    val cy = size.height * 0.37f
-    val r = u * 0.185f
-    val stroke = u * 0.045f
-
-    fun at(x: Float, y: Float) = Offset(cx + r * x, cy + r * y)
-    fun star(x: Float, y: Float, s: Float) {
-        val p = at(x, y)
-        val d = r * s
-        drawLine(seed, Offset(p.x - d, p.y), Offset(p.x + d, p.y), strokeWidth = stroke * 0.7f, cap = StrokeCap.Round)
-        drawLine(seed, Offset(p.x, p.y - d), Offset(p.x, p.y + d), strokeWidth = stroke * 0.7f, cap = StrokeCap.Round)
+    fun inkOf(role: StickerInk): Color = when (role) {
+        StickerInk.SEED -> seed
+        StickerInk.INK -> ink
+        StickerInk.TILE -> tile
+        StickerInk.WARNING -> warning
     }
-
-    when (id) {
-        "moon" -> {
-            drawCircle(seed, radius = r, center = Offset(cx, cy))
-            drawCircle(tile, radius = r * 0.82f, center = at(0.42f, -0.18f))
-            star(0.82f, -0.62f, 0.16f)
-            star(0.42f, 0.72f, 0.10f)
-        }
-        "snow" -> {
-            for (i in 0 until 6) {
-                val a = Math.toRadians(i * 60.0)
-                val dx = cos(a).toFloat()
-                val dy = sin(a).toFloat()
-                drawLine(seed, at(dx * 0.22f, dy * 0.22f), at(dx, dy), strokeWidth = stroke, cap = StrokeCap.Round)
-                val bx = dx * 0.66f
-                val by = dy * 0.66f
-                val a1 = a + Math.toRadians(45.0)
-                val a2 = a - Math.toRadians(45.0)
-                drawLine(
-                    seed,
-                    at(bx, by),
-                    at(bx + cos(a1).toFloat() * 0.30f, by + sin(a1).toFloat() * 0.30f),
-                    strokeWidth = stroke * 0.75f,
-                    cap = StrokeCap.Round,
-                )
-                drawLine(
-                    seed,
-                    at(bx, by),
-                    at(bx + cos(a2).toFloat() * 0.30f, by + sin(a2).toFloat() * 0.30f),
-                    strokeWidth = stroke * 0.75f,
-                    cap = StrokeCap.Round,
-                )
+    fun buildPath(commands: List<PathCmd>): Path = Path().apply {
+        commands.forEach { cmd ->
+            when (cmd) {
+                is PathCmd.MoveTo -> moveTo(cmd.x * w, cmd.y * h)
+                is PathCmd.LineTo -> lineTo(cmd.x * w, cmd.y * h)
+                is PathCmd.CubicTo -> cubicTo(cmd.x1 * w, cmd.y1 * h, cmd.x2 * w, cmd.y2 * h, cmd.x3 * w, cmd.y3 * h)
+                is PathCmd.QuadTo -> quadraticTo(cmd.cx * w, cmd.cy * h, cmd.x * w, cmd.y * h)
+                PathCmd.Close -> close()
             }
-            drawCircle(ink, radius = u * 0.035f, center = Offset(cx, cy))
         }
-        "tea" -> {
-            val steam = Path().apply {
-                moveTo(cx - r * 0.34f, cy - r * 0.30f)
-                cubicTo(cx - r * 0.52f, cy - r * 0.62f, cx - r * 0.14f, cy - r * 0.78f, cx - r * 0.34f, cy - r * 1.08f)
-                moveTo(cx + r * 0.34f, cy - r * 0.30f)
-                cubicTo(cx + r * 0.16f, cy - r * 0.62f, cx + r * 0.52f, cy - r * 0.78f, cx + r * 0.34f, cy - r * 1.08f)
-            }
-            drawPath(steam, seed.copy(alpha = 0.55f), style = Stroke(width = stroke * 0.8f, cap = StrokeCap.Round))
-            val cupW = r * 1.45f
-            val cupH = r * 1.0f
-            drawRoundRect(
-                seed,
-                topLeft = Offset(cx - cupW / 2f, cy - r * 0.18f),
-                size = Size(cupW, cupH),
-                cornerRadius = CornerRadius(r * 0.34f),
+    }
+    ops.forEach { op ->
+        val color = inkOf(op.color).copy(alpha = op.alpha.coerceIn(0f, 1f))
+        when (op) {
+            is StickerOp.Line -> drawLine(
+                color,
+                Offset(op.x1 * w, op.y1 * h),
+                Offset(op.x2 * w, op.y2 * h),
+                strokeWidth = op.width * u,
+                cap = if (op.round) StrokeCap.Round else StrokeCap.Butt,
             )
-            drawArc(
-                seed,
-                startAngle = -72f,
-                sweepAngle = 144f,
+            is StickerOp.Circle -> {
+                val center = Offset(op.cx * w, op.cy * h)
+                if (op.strokeWidth > 0f) {
+                    drawCircle(color, radius = op.radius * u, center = center, style = Stroke(width = op.strokeWidth * u))
+                } else {
+                    drawCircle(color, radius = op.radius * u, center = center)
+                }
+            }
+            is StickerOp.RoundRect -> drawRoundRect(
+                color,
+                topLeft = Offset(op.left * w, op.top * h),
+                size = Size(op.width * w, op.height * h),
+                cornerRadius = CornerRadius(op.radius * u),
+            )
+            is StickerOp.Arc -> drawArc(
+                color,
+                startAngle = op.startAngle,
+                sweepAngle = op.sweepAngle,
                 useCenter = false,
-                topLeft = Offset(cx + cupW / 2f - r * 0.30f, cy + r * 0.02f),
-                size = Size(r * 0.78f, r * 0.78f),
-                style = Stroke(width = stroke, cap = StrokeCap.Round),
+                topLeft = Offset(op.left * w, op.top * h),
+                size = Size(op.width * w, op.height * h),
+                style = Stroke(width = op.strokeWidth * u, cap = StrokeCap.Round),
             )
-            drawLine(
-                seed.copy(alpha = 0.45f),
-                Offset(cx - r * 1.0f, cy + r * 1.06f),
-                Offset(cx + r * 1.0f, cy + r * 1.06f),
-                strokeWidth = stroke,
-                cap = StrokeCap.Round,
-            )
-            drawCircle(tile.copy(alpha = 0.5f), radius = r * 0.11f, center = at(-0.30f, 0.14f))
-        }
-        "lamp" -> {
-            drawCircle(q.warning.copy(alpha = 0.20f), radius = r * 1.45f, center = at(0f, 0.10f))
-            drawRoundRect(
-                seed,
-                topLeft = Offset(cx - r * 0.60f, cy - r * 0.55f),
-                size = Size(r * 1.20f, r * 1.35f),
-                cornerRadius = CornerRadius(r * 0.42f),
-            )
-            drawRoundRect(
-                ink,
-                topLeft = Offset(cx - r * 0.38f, cy - r * 0.78f),
-                size = Size(r * 0.76f, r * 0.22f),
-                cornerRadius = CornerRadius(r * 0.10f),
-            )
-            drawRoundRect(
-                ink,
-                topLeft = Offset(cx - r * 0.38f, cy + r * 0.74f),
-                size = Size(r * 0.76f, r * 0.22f),
-                cornerRadius = CornerRadius(r * 0.10f),
-            )
-            drawLine(q.warning, at(0f, 0.96f), at(0f, 1.34f), strokeWidth = stroke, cap = StrokeCap.Round)
-            drawCircle(q.warning, radius = r * 0.26f, center = at(0f, 0.10f))
-            drawCircle(tile.copy(alpha = 0.75f), radius = r * 0.11f, center = at(0f, 0.10f))
-        }
-        "sleepy" -> {
-            val eye = Path().apply {
-                moveTo(cx - r * 0.92f, cy - r * 0.05f)
-                quadraticTo(cx, cy + r * 0.80f, cx + r * 0.92f, cy - r * 0.05f)
-            }
-            drawPath(eye, seed, style = Stroke(width = stroke * 1.15f, cap = StrokeCap.Round))
-            listOf(-0.55f, 0f, 0.55f).forEach { k ->
-                val ax = cx + r * k
-                val ay = cy + r * (0.40f - kotlin.math.abs(k) * 0.20f)
-                drawLine(
-                    seed,
-                    Offset(ax, ay),
-                    Offset(ax + r * k * 0.22f, ay + r * 0.28f),
-                    strokeWidth = stroke * 0.7f,
-                    cap = StrokeCap.Round,
-                )
-            }
-            fun z(ox: Float, oy: Float, s: Float) {
-                drawLine(ink, at(ox, oy), at(ox + s, oy), strokeWidth = stroke * 0.75f, cap = StrokeCap.Round)
-                drawLine(ink, at(ox + s, oy), at(ox, oy + s), strokeWidth = stroke * 0.75f, cap = StrokeCap.Round)
-                drawLine(ink, at(ox, oy + s), at(ox + s, oy + s), strokeWidth = stroke * 0.75f, cap = StrokeCap.Round)
-            }
-            z(0.42f, -1.02f, 0.34f)
-            z(1.00f, -1.42f, 0.25f)
-        }
-        "wind" -> {
-            val w1 = Path().apply {
-                moveTo(cx - r * 1.10f, cy - r * 0.40f)
-                cubicTo(cx - r * 0.30f, cy - r * 0.78f, cx + r * 0.50f, cy - r * 0.48f, cx + r * 0.34f, cy - r * 0.10f)
-                cubicTo(cx + r * 0.22f, cy + r * 0.16f, cx - r * 0.10f, cy + r * 0.08f, cx + r * 0.02f, cy - r * 0.14f)
-            }
-            val w2 = Path().apply {
-                moveTo(cx - r * 1.14f, cy + r * 0.22f)
-                cubicTo(cx - r * 0.30f, cy + r * 0.04f, cx + r * 0.40f, cy + r * 0.30f, cx + r * 1.06f, cy + r * 0.08f)
-            }
-            val w3 = Path().apply {
-                moveTo(cx - r * 0.86f, cy + r * 0.70f)
-                cubicTo(cx - r * 0.20f, cy + r * 0.62f, cx + r * 0.20f, cy + r * 0.80f, cx + r * 0.62f, cy + r * 0.68f)
-            }
-            drawPath(w1, seed, style = Stroke(width = stroke, cap = StrokeCap.Round))
-            drawPath(w2, seed, style = Stroke(width = stroke, cap = StrokeCap.Round))
-            drawPath(w3, seed.copy(alpha = 0.55f), style = Stroke(width = stroke * 0.8f, cap = StrokeCap.Round))
-            val leaf = Path().apply {
-                moveTo(cx + r * 0.50f, cy - r * 0.88f)
-                quadraticTo(cx + r * 1.02f, cy - r * 1.02f, cx + r * 0.98f, cy - r * 0.46f)
-                quadraticTo(cx + r * 0.56f, cy - r * 0.46f, cx + r * 0.50f, cy - r * 0.88f)
-                close()
-            }
-            drawPath(leaf, ink.copy(alpha = 0.85f))
-        }
-        "quiet" -> {
-            drawCircle(seed, radius = r * 0.20f, center = Offset(cx, cy))
-            drawCircle(seed.copy(alpha = 0.62f), radius = r * 0.55f, center = Offset(cx, cy), style = Stroke(width = stroke))
-            drawCircle(seed.copy(alpha = 0.36f), radius = r * 0.88f, center = Offset(cx, cy), style = Stroke(width = stroke * 0.8f))
-            drawCircle(seed.copy(alpha = 0.20f), radius = r * 1.16f, center = Offset(cx, cy), style = Stroke(width = stroke * 0.65f))
-        }
-        "night" -> {
-            val mr = r * 0.86f
-            drawCircle(seed, radius = mr, center = Offset(cx - r * 0.18f, cy))
-            drawCircle(tile, radius = mr * 0.82f, center = Offset(cx - r * 0.18f + mr * 0.42f, cy - mr * 0.18f))
-            star(0.82f, -0.58f, 0.17f)
-            star(0.46f, 0.42f, 0.11f)
-            star(1.06f, 0.16f, 0.10f)
-        }
-        "rain" -> {
-            drawCircle(seed, radius = r * 0.42f, center = at(-0.48f, 0.04f))
-            drawCircle(seed, radius = r * 0.56f, center = at(0.04f, -0.22f))
-            drawCircle(seed, radius = r * 0.38f, center = at(0.56f, 0.06f))
-            drawRoundRect(
-                seed,
-                topLeft = Offset(cx - r * 0.48f, cy + r * 0.04f),
-                size = Size(r * 1.04f, r * 0.42f),
-                cornerRadius = CornerRadius(r * 0.21f),
-            )
-            listOf(-0.50f, 0f, 0.50f).forEach { k ->
-                drawLine(
-                    ink,
-                    at(k, 0.70f),
-                    at(k - 0.16f, 1.10f),
-                    strokeWidth = stroke * 0.85f,
-                    cap = StrokeCap.Round,
-                )
+            is StickerOp.ShapePath -> {
+                val path = buildPath(op.commands)
+                if (op.strokeWidth > 0f) {
+                    drawPath(path, color, style = Stroke(width = op.strokeWidth * u, cap = StrokeCap.Round))
+                } else {
+                    drawPath(path, color)
+                }
             }
         }
-        "miss" -> {
-            val hs = r * 0.95f
-            val heart = Path().apply {
-                moveTo(cx, cy + hs * 0.86f)
-                cubicTo(cx - hs * 1.50f, cy + hs * 0.04f, cx - hs * 0.86f, cy - hs * 1.06f, cx, cy - hs * 0.34f)
-                cubicTo(cx + hs * 0.86f, cy - hs * 1.06f, cx + hs * 1.50f, cy + hs * 0.04f, cx, cy + hs * 0.86f)
-                close()
-            }
-            drawPath(heart, seed)
-            drawCircle(tile.copy(alpha = 0.45f), radius = hs * 0.12f, center = Offset(cx - hs * 0.42f, cy - hs * 0.22f))
-        }
-        else -> drawCircle(seed, radius = r * 0.6f, center = Offset(cx, cy))
     }
 }
 

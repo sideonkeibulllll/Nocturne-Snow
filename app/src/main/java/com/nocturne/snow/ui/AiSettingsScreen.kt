@@ -27,6 +27,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -49,6 +50,7 @@ import com.nocturne.snow.data.AiScheduledMessage
 import com.nocturne.snow.data.AiService
 import com.nocturne.snow.data.ExpressionRules
 import com.nocturne.snow.data.GroupRules
+import com.nocturne.snow.data.McpRegistry
 import com.nocturne.snow.data.MemoryRules
 import com.nocturne.snow.data.Member
 import com.nocturne.snow.data.ScheduleRules
@@ -71,6 +73,7 @@ fun AiSettingsScreen(
     vault: Vault,
     member: Member,
     onBack: () -> Unit,
+    onOpenWorkspace: () -> Unit = {},
 ) {
     val q = LocalQ.current
     val toast = LocalToast.current
@@ -89,6 +92,14 @@ fun AiSettingsScreen(
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val scheduled by remember(member.id) { vault.ai.observeScheduled(member.id) }
         .collectAsStateWithLifecycle(initialValue = emptyList())
+    val mcpSettings by remember(member.id) { vault.ai.observeMcpSettings(member.id) }
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val enabledServerCount = remember(mcpSettings) {
+        val map = mcpSettings.associate { it.serverId to it.enabled }
+        McpRegistry.servers.count { map[it.id] ?: true }
+    }
+    var overridePickerOpen by remember { mutableStateOf(false) }
+    var overrideManualOpen by remember { mutableStateOf(false) }
 
     var creatingService by remember { mutableStateOf(false) }
     var editingService by remember { mutableStateOf<AiService?>(null) }
@@ -287,17 +298,83 @@ fun AiSettingsScreen(
                             }
                         }
                         Spacer(Modifier.height(10.dp))
-                        InlineSaveField(
-                            label = "单独填模型名",
-                            value = modelDraft,
-                            placeholder = "留空沿用所选服务里的模型",
-                            hint = "只对这个 AI 生效。",
-                            onSave = { value ->
-                                modelDraft = value
-                                update({ it.copy(modelOverride = value) }, success = "模型名已保存")
-                            },
+                        Text("单独填模型名", style = QType.label, color = q.inkSoft)
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            modelDraft.ifBlank { "留空沿用所选服务里的模型" },
+                            style = QType.sub,
+                            color = if (modelDraft.isBlank()) q.inkFaint else q.ink,
                         )
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            QButton(
+                                "从模型列表选择",
+                                {
+                                    if (effectiveService == null) {
+                                        toast("还没有可用的模型服务")
+                                    } else {
+                                        overridePickerOpen = true
+                                    }
+                                },
+                                variant = BtnVariant.Tonal,
+                                size = BtnSize.Sm,
+                                enabled = effectiveService != null,
+                            )
+                            QButton(
+                                if (overrideManualOpen) "收起手动输入" else "手动输入",
+                                { overrideManualOpen = !overrideManualOpen },
+                                variant = BtnVariant.Ghost,
+                                size = BtnSize.Sm,
+                            )
+                        }
+                        if (overrideManualOpen) {
+                            Spacer(Modifier.height(8.dp))
+                            InlineSaveField(
+                                label = "手动输入模型名",
+                                value = modelDraft,
+                                placeholder = "留空沿用所选服务里的模型",
+                                hint = "只对这个 AI 生效。",
+                                onSave = { value ->
+                                    modelDraft = value
+                                    update({ it.copy(modelOverride = value) }, success = "模型名已保存")
+                                },
+                            )
+                        } else {
+                            Text(
+                                "只对这个 AI 生效；列表来自「${effectiveService?.name ?: "所选服务"}」的模型列表。",
+                                style = QType.small,
+                                color = q.inkFaint,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
+                        }
                     }
+                }
+
+                /* ---------------- AI 工作区 ---------------- */
+                SectionTitle("AI 工作区", Modifier.padding(horizontal = 4.dp))
+                Panel(Modifier.padding(horizontal = 20.dp), padding = 16.dp) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("MCP 应用与文件柜", style = QType.sub, color = q.ink, modifier = Modifier.weight(1f))
+                        QTag("已启用 $enabledServerCount / ${McpRegistry.servers.size} 个应用", color = q.primary)
+                    }
+                    Text(
+                        "内置「表情工作区」与「AI 文件柜」：AI 可以检索/收藏表情并在回复里发表情，也能读写自己专属文件夹里的文件。" +
+                            "每个 AI 的启停开关、工具说明、最近调用记录和文件都在工作区里查看。",
+                        style = QType.small,
+                        color = q.inkFaint,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    QButton(
+                        "进入 AI 工作区",
+                        onOpenWorkspace,
+                        variant = BtnVariant.Tonal,
+                        icon = QIcons.grid,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
 
                 /* ---------------- 人设与说话方式 ---------------- */
@@ -378,6 +455,12 @@ fun AiSettingsScreen(
                         "偶尔引用对方上一句，第一条气泡上方显示小引用条。默认开。",
                         p.quoteReply,
                     ) { checked -> update({ it.copy(quoteReply = checked) }) }
+                    SwitchRow(
+                        "让 AI 看图片",
+                        "开启后，AI 能真正看到你发来的图片和表情（压缩后随请求发往模型服务），知道画面内容和表情含义；" +
+                            "模型或端点不支持图片时会自动降级为只发文字提示并重试一次。默认开。",
+                        p.visionEnabled,
+                    ) { checked -> update({ it.copy(visionEnabled = checked) }) }
                     SwitchRow(
                         "群聊主动插话",
                         "开启后会在群聊里克制地偶尔插一句：同一个群至少间隔 ${GroupRules.PROACTIVE_COOLDOWN_MS / 60_000} 分钟、" +
@@ -818,6 +901,21 @@ fun AiSettingsScreen(
                 }
             },
             onDismiss = { confirmResetAffection = null },
+        )
+    }
+    if (overridePickerOpen && effectiveService != null) {
+        ModelPickerSheet(
+            vault = vault,
+            service = effectiveService,
+            current = p.modelOverride,
+            title = "选择这个 AI 的模型",
+            emptyLabel = "留空沿用所选服务里的模型",
+            onDismiss = { overridePickerOpen = false },
+            onPick = { value ->
+                overridePickerOpen = false
+                modelDraft = value
+                update({ it.copy(modelOverride = value) }, success = "模型名已保存")
+            },
         )
     }
 }
@@ -1521,6 +1619,12 @@ private fun ServiceEditorSheet(
     var model by remember { mutableStateOf(existing?.model ?: "") }
     var mode by remember { mutableStateOf(existing?.mode ?: AiDefaults.MODE_CHAT) }
     var saving by remember { mutableStateOf(false) }
+    var models by remember { mutableStateOf<List<String>>(emptyList()) }
+    var fetchingModels by remember { mutableStateOf(false) }
+    var modelError by remember { mutableStateOf<String?>(null) }
+    var pickerOpen by remember { mutableStateOf(false) }
+    var modelSearch by remember { mutableStateOf("") }
+    var manualModel by remember { mutableStateOf(false) }
     val modes = listOf(AiDefaults.MODE_CHAT, AiDefaults.MODE_AGENT)
 
     fun save() {
@@ -1585,7 +1689,124 @@ private fun ServiceEditorSheet(
             password = true,
         )
         Label("模型名")
-        QField(model, { model = it }, Modifier.fillMaxWidth(), placeholder = "留空表示用端点默认模型")
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(q.surfaceLow)
+                .padding(horizontal = 14.dp, vertical = 13.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                model.ifBlank { "留空 · 端点默认模型" },
+                style = QType.body,
+                color = if (model.isBlank()) q.inkFaint else q.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            QButton(
+                if (fetchingModels) "获取中…" else "获取模型列表",
+                {
+                    if (fetchingModels) return@QButton
+                    val cleanUrl = baseUrl.trim()
+                    if (!cleanUrl.startsWith("http://", ignoreCase = true) && !cleanUrl.startsWith("https://", ignoreCase = true)) {
+                        modelError = "服务地址要以 http:// 或 https:// 开头"
+                        return@QButton
+                    }
+                    fetchingModels = true
+                    modelError = null
+                    scope.launch {
+                        val result = vault.ai.listModels(cleanUrl, apiKey.trim(), existing?.builtin ?: false)
+                        fetchingModels = false
+                        result.fold(
+                            onSuccess = { list ->
+                                if (list.isEmpty()) {
+                                    modelError = "端点返回了空的模型列表，可以手动输入模型名"
+                                    pickerOpen = false
+                                } else {
+                                    models = list
+                                    modelSearch = ""
+                                    pickerOpen = true
+                                    modelError = null
+                                }
+                            },
+                            onFailure = { error ->
+                                pickerOpen = false
+                                modelError = when (error) {
+                                    is AiException -> error.userMessage(false)
+                                    else -> "获取模型列表失败：${error.message ?: "未知错误"}"
+                                }
+                            },
+                        )
+                    }
+                },
+                variant = BtnVariant.Tonal,
+                size = BtnSize.Sm,
+                enabled = !fetchingModels && baseUrl.isNotBlank(),
+            )
+            QButton(
+                if (manualModel) "收起手动输入" else "手动输入",
+                { manualModel = !manualModel },
+                variant = BtnVariant.Ghost,
+                size = BtnSize.Sm,
+            )
+        }
+        modelError?.let { message ->
+            Text(message, style = QType.small, color = q.error, modifier = Modifier.padding(top = 6.dp))
+        }
+        if (manualModel) {
+            Spacer(Modifier.height(8.dp))
+            QField(model, { model = it }, Modifier.fillMaxWidth(), placeholder = "留空表示用端点默认模型")
+            Text("手动填写的模型名会原样保存。", style = QType.small, color = q.inkFaint, modifier = Modifier.padding(top = 4.dp))
+        }
+        if (pickerOpen) {
+            Spacer(Modifier.height(8.dp))
+            QField(modelSearch, { modelSearch = it }, Modifier.fillMaxWidth(), placeholder = "搜索模型 id")
+            val filtered = remember(models, modelSearch) {
+                val key = modelSearch.trim().lowercase()
+                if (key.isEmpty()) models else models.filter { it.lowercase().contains(key) }
+            }
+            Spacer(Modifier.height(6.dp))
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 220.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(q.surfaceLow)
+                    .verticalScroll(rememberScrollState())
+                    .padding(vertical = 4.dp),
+            ) {
+                SelectRow("留空使用端点默认模型", model.isBlank()) {
+                    model = ""
+                    pickerOpen = false
+                }
+                if (filtered.isEmpty()) {
+                    Text(
+                        "没有匹配的模型",
+                        style = QType.small,
+                        color = q.inkFaint,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                } else {
+                    filtered.forEach { id ->
+                        SelectRow(id, model == id) {
+                            model = id
+                            pickerOpen = false
+                        }
+                    }
+                }
+            }
+            Text(
+                "共 ${models.size} 个模型；点一下回填，再次点击「获取模型列表」可重新拉取。",
+                style = QType.small,
+                color = q.inkFaint,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
         Label("接入方式")
         Segmented(
             listOf("普通对话", "记忆库代理"),
@@ -1610,6 +1831,97 @@ private fun ServiceEditorSheet(
                 modifier = Modifier.weight(1f),
                 enabled = !saving && name.isNotBlank() && baseUrl.isNotBlank(),
             )
+        }
+        Spacer(Modifier.height(8.dp))
+    }
+}
+
+/** 从某个服务的 /models 拉取模型列表并单选：顶部可留空沿用服务默认模型，支持搜索。 */
+@Composable
+private fun ModelPickerSheet(
+    vault: Vault,
+    service: AiService,
+    current: String,
+    title: String,
+    emptyLabel: String,
+    onDismiss: () -> Unit,
+    onPick: (String) -> Unit,
+) {
+    val q = LocalQ.current
+    val scope = rememberCoroutineScope()
+    var models by remember { mutableStateOf<List<String>>(emptyList()) }
+    var loading by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var search by remember { mutableStateOf("") }
+    var reload by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(service.id, service.baseUrl, service.apiKey, service.builtin, reload) {
+        loading = true
+        error = null
+        val result = vault.ai.listModels(service.baseUrl, service.apiKey, service.builtin)
+        loading = false
+        result.fold(
+            onSuccess = { list ->
+                models = list
+                if (list.isEmpty()) error = "端点返回了空的模型列表"
+            },
+            onFailure = { failure ->
+                models = emptyList()
+                error = when (failure) {
+                    is AiException -> failure.userMessage(false)
+                    else -> "获取模型列表失败：${failure.message ?: "未知错误"}"
+                }
+            },
+        )
+    }
+
+    QSheet(
+        onDismiss = onDismiss,
+        title = title,
+        subtitle = "从「${service.name}」的 /models 拉取；也可以留空沿用服务默认模型。",
+    ) {
+        when {
+            loading -> Text("正在获取模型列表…", style = QType.small, color = q.inkFaint)
+            error != null -> {
+                Text(error!!, style = QType.small, color = q.error)
+                Spacer(Modifier.height(8.dp))
+                QButton("重试", { reload++ }, variant = BtnVariant.Tonal, size = BtnSize.Sm)
+            }
+            else -> {
+                QField(search, { search = it }, Modifier.fillMaxWidth(), placeholder = "搜索模型 id")
+                Spacer(Modifier.height(8.dp))
+                val filtered = remember(models, search) {
+                    val key = search.trim().lowercase()
+                    if (key.isEmpty()) models else models.filter { it.lowercase().contains(key) }
+                }
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 300.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(vertical = 4.dp),
+                ) {
+                    SelectRow(emptyLabel, current.isBlank()) { onPick("") }
+                    if (filtered.isEmpty()) {
+                        Text(
+                            "没有匹配的模型",
+                            style = QType.small,
+                            color = q.inkFaint,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    } else {
+                        filtered.forEach { id ->
+                            SelectRow(id, current == id) { onPick(id) }
+                        }
+                    }
+                }
+                Text(
+                    "共 ${models.size} 个模型",
+                    style = QType.small,
+                    color = q.inkFaint,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
         }
         Spacer(Modifier.height(8.dp))
     }

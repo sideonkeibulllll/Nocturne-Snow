@@ -634,6 +634,55 @@ class MemberStore(
         stickerFile(target.file).delete()
     }
 
+    suspend fun stickerById(id: Long): Sticker? = stickers.byId(id)
+
+    suspend fun stickersAll(): List<Sticker> = stickers.all()
+
+    suspend fun stickerBySourceHash(hash: String): Sticker? =
+        if (hash.isBlank()) null else stickers.bySourceHash(hash)
+
+    /**
+     * 复制一张图片（不移动源文件）收进这位成员的表情目录并登记，可带描述与来源哈希。
+     * 供 AI 收藏聊天图片/表情使用；失败返回 null。
+     */
+    suspend fun addStickerCopy(
+        source: File,
+        name: String = "",
+        description: String = "",
+        sourceHash: String = "",
+    ): Sticker? {
+        return try {
+            if (!source.isFile) return null
+            val dir = stickersDir()
+            dir.mkdirs()
+            val ext = source.extension.lowercase().ifEmpty { "jpg" }
+            val fileName = "${UUID.randomUUID()}.$ext"
+            val target = File(dir, fileName)
+            source.copyTo(target, overwrite = true)
+            val sticker = Sticker(
+                file = fileName,
+                name = name.trim().take(20),
+                createdAt = System.currentTimeMillis(),
+                description = description.trim().take(300),
+                sourceHash = sourceHash.trim(),
+            )
+            sticker.copy(id = stickers.insert(sticker))
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** 更新一条表情的名字/描述（AI 重复 describe_image 时用）；返回更新后的记录。 */
+    suspend fun updateStickerMeta(id: Long, name: String, description: String): Sticker? {
+        val existing = stickers.byId(id) ?: return null
+        val updated = existing.copy(
+            name = name.trim().take(20).ifEmpty { existing.name },
+            description = description.trim().take(300),
+        )
+        stickers.update(updated)
+        return updated
+    }
+
     /* ------------------------------------------------------------------ 事项投票 */
 
     /** 观察某会话的全部投票（含选项、SQL 统计的真实票数与投票人），按创建时间倒序。 */

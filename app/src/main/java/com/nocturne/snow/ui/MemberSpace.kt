@@ -91,6 +91,8 @@ fun MemberSpace(
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
     // AI 设置（全屏，从 AI 身份的「我」页或设置页滑入）
     var aiSettingsOpen by rememberSaveable { mutableStateOf(false) }
+    // AI 工作区（全屏，从 AI 设置页滑入）
+    var aiWorkspaceOpen by rememberSaveable { mutableStateOf(false) }
     // 解包查看已删除的文字（全屏，从设置页滑入）
     var keptOpen by rememberSaveable { mutableStateOf(false) }
     var contactProfileId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -132,6 +134,7 @@ fun MemberSpace(
         selfProfile = false
         settingsOpen = false
         aiSettingsOpen = false
+        aiWorkspaceOpen = false
         keptOpen = false
         contactProfileId = null
         groupChatId = null
@@ -208,6 +211,7 @@ fun MemberSpace(
         selfProfile = false
         settingsOpen = false
         aiSettingsOpen = false
+        aiWorkspaceOpen = false
         keptOpen = false
         contactProfileId = null
         chatId = null
@@ -495,6 +499,21 @@ fun MemberSpace(
             vault = vault,
             member = member,
             onBack = { aiSettingsOpen = false },
+            onOpenWorkspace = { aiWorkspaceOpen = true },
+        )
+    }
+
+    // AI 工作区：从 AI 设置页滑入，盖在 AI 设置之上；返回键回到 AI 设置
+    AnimatedVisibility(
+        visible = aiWorkspaceOpen,
+        enter = slideInHorizontally(tween(380, easing = QEase.emphasized)) { it } + fadeIn(tween(200)),
+        exit = slideOutHorizontally(tween(220, easing = QEase.accel)) { it } + fadeOut(tween(160)),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        AiWorkspaceScreen(
+            vault = vault,
+            member = member,
+            onBack = { aiWorkspaceOpen = false },
         )
     }
 
@@ -788,6 +807,7 @@ fun MemberSpace(
                     selfProfile = false
                     settingsOpen = false
                     aiSettingsOpen = false
+                    aiWorkspaceOpen = false
                     keptOpen = false
                     contactProfileId = null
                     groupChatId = null

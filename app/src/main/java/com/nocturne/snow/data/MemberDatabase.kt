@@ -522,6 +522,10 @@ data class Sticker(
     val file: String,
     val name: String = "",
     val createdAt: Long = 0L,
+    /** AI 收藏表情时写的描述（普通手动添加的表情为空）。 */
+    @ColumnInfo(defaultValue = "''") val description: String = "",
+    /** 来源图片内容哈希（SHA-256 十六进制），用于 AI 收藏表情时去重；手动添加为空。 */
+    @ColumnInfo(defaultValue = "''") val sourceHash: String = "",
 )
 
 /** 自己资料页的真实统计：当前成员世界里的非空会话数、消息总数、联系人数量。 */
@@ -1093,8 +1097,17 @@ interface StickerDao {
     @Query("SELECT * FROM stickers ORDER BY createdAt DESC, id DESC")
     suspend fun all(): List<Sticker>
 
+    @Query("SELECT * FROM stickers WHERE id = :id")
+    suspend fun byId(id: Long): Sticker?
+
+    @Query("SELECT * FROM stickers WHERE sourceHash = :hash AND sourceHash != '' LIMIT 1")
+    suspend fun bySourceHash(hash: String): Sticker?
+
     @Insert
     suspend fun insert(sticker: Sticker): Long
+
+    @Update
+    suspend fun update(sticker: Sticker)
 
     @Query("DELETE FROM stickers WHERE id = :id")
     suspend fun delete(id: Long)
@@ -1165,7 +1178,7 @@ interface MomentDao {
         Sticker::class,
         Moment::class, MomentLike::class, MomentComment::class,
     ],
-    version = 11,
+    version = 12,
     exportSchema = false,
 )
 abstract class MemberDatabase : RoomDatabase() {
@@ -1406,11 +1419,22 @@ abstract class MemberDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * 版本 11 → 12：自定义表情增加 AI 写的描述与来源哈希（去重/检索用）。
+         * 只加列，不动旧表情与旧消息。
+         */
+        val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `stickers` ADD COLUMN `description` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `stickers` ADD COLUMN `sourceHash` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         val MIGRATIONS: Array<Migration> =
             arrayOf(
                 MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5,
                 MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10,
-                MIGRATION_10_11,
+                MIGRATION_10_11, MIGRATION_11_12,
             )
     }
 }

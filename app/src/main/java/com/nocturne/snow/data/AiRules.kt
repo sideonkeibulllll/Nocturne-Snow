@@ -4,11 +4,18 @@ import java.time.LocalTime
 import java.util.Random
 import kotlin.math.min
 
-/** 一条准备发出的 AI 气泡：第一条可以带一段对方原话引用。 */
+/**
+ * 一条准备发出的 AI 气泡：第一条可以带一段对方原话引用。
+ * 表情气泡 text 为空，带 [stickerBuiltinId]（内置）或 [stickerId]（AI 自己表情库里的自定义表情 id）。
+ */
 data class ReplyBubble(
     val text: String,
     val quote: String = "",
-)
+    val stickerBuiltinId: String? = null,
+    val stickerId: Long? = null,
+) {
+    val isSticker: Boolean get() = stickerBuiltinId != null || stickerId != null
+}
 
 /**
  * 拟人回复里的纯规则：清理 markdown、分段、错别字、打字延迟、活跃时段判断等。

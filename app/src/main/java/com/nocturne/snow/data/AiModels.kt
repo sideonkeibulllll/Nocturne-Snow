@@ -117,6 +117,8 @@ data class AiProfile(
     val useCustomService: Boolean = false,
     val serviceId: Long? = null,
     val modelOverride: String = "",
+    /** 是否让这个 AI 真正看到聊天里发来的图片与表情（关闭后只收到文字提示）。 */
+    @ColumnInfo(defaultValue = "1") val visionEnabled: Boolean = true,
     val updatedAt: Long = 0L,
 )
 
@@ -341,6 +343,68 @@ data class AiGroupState(
     val day: String = "",
     val todayCount: Int = 0,
 )
+
+/** 每位 AI 独立的 MCP 应用启停状态；表里没有记录时按默认启用处理。 */
+@Entity(
+    tableName = "ai_mcp_settings",
+    primaryKeys = ["aiMemberId", "serverId"],
+    foreignKeys = [
+        ForeignKey(entity = Member::class, parentColumns = ["id"], childColumns = ["aiMemberId"], onDelete = ForeignKey.CASCADE),
+    ],
+)
+data class AiMcpSetting(
+    val aiMemberId: Long,
+    val serverId: String,
+    val enabled: Boolean = true,
+)
+
+/** AI 工作区里一次工具调用的日志（参数与结果都只存截断摘要，不存密钥）。 */
+@Entity(
+    tableName = "ai_mcp_logs",
+    indices = [Index("aiMemberId")],
+    foreignKeys = [
+        ForeignKey(entity = Member::class, parentColumns = ["id"], childColumns = ["aiMemberId"], onDelete = ForeignKey.CASCADE),
+    ],
+)
+data class AiMcpLog(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val aiMemberId: Long,
+    val serverId: String,
+    val toolName: String,
+    val argsSummary: String,
+    val resultSummary: String,
+    val createdAt: Long,
+)
+
+@Dao
+interface AiMcpSettingDao {
+    @Query("SELECT * FROM ai_mcp_settings WHERE aiMemberId = :aiMemberId")
+    fun observeForAi(aiMemberId: Long): Flow<List<AiMcpSetting>>
+
+    @Query("SELECT * FROM ai_mcp_settings WHERE aiMemberId = :aiMemberId")
+    suspend fun allForAi(aiMemberId: Long): List<AiMcpSetting>
+
+    @Query("SELECT * FROM ai_mcp_settings WHERE aiMemberId = :aiMemberId AND serverId = :serverId LIMIT 1")
+    suspend fun byKey(aiMemberId: Long, serverId: String): AiMcpSetting?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(setting: AiMcpSetting)
+}
+
+@Dao
+interface AiMcpLogDao {
+    @Query("SELECT * FROM ai_mcp_logs WHERE aiMemberId = :aiMemberId ORDER BY createdAt DESC, id DESC LIMIT :limit")
+    fun observeRecent(aiMemberId: Long, limit: Int = 40): Flow<List<AiMcpLog>>
+
+    @Insert
+    suspend fun insert(log: AiMcpLog): Long
+
+    @Query(
+        "DELETE FROM ai_mcp_logs WHERE aiMemberId = :aiMemberId AND id NOT IN (" +
+            "SELECT id FROM ai_mcp_logs WHERE aiMemberId = :aiMemberId ORDER BY createdAt DESC, id DESC LIMIT :keep)",
+    )
+    suspend fun prune(aiMemberId: Long, keep: Int = 200)
+}
 
 @Dao
 interface AiMemoryDao {
@@ -600,4 +664,10 @@ interface AiExtrasDao {
 
     @Query("DELETE FROM ai_group_state WHERE aiMemberId = :memberId")
     suspend fun deleteGroupStatesForMember(memberId: Long)
+
+    @Query("DELETE FROM ai_mcp_settings WHERE aiMemberId = :memberId")
+    suspend fun deleteMcpSettingsForMember(memberId: Long)
+
+    @Query("DELETE FROM ai_mcp_logs WHERE aiMemberId = :memberId")
+    suspend fun deleteMcpLogsForMember(memberId: Long)
 }

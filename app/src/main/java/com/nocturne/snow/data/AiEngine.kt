@@ -18,6 +18,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -46,6 +47,12 @@ class AiEngine(private val vault: Vault) {
     private val relationDao get() = vault.aiRelationStateDao
     private val scheduleDao get() = vault.aiScheduledMessageDao
     private val groupStateDao get() = vault.aiGroupStateDao
+    private val mcpSettingDao get() = vault.aiMcpSettingDao
+    private val mcpLogDao get() = vault.aiMcpLogDao
+
+    /** 本次进程内记住「这个端点不支持 tools / 不支持图片」，后续请求直接降级，避免每轮都撞错。 */
+    private val toolsUnsupportedEndpoints = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private val visionUnsupportedEndpoints = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val workers = mutableMapOf<RoundKey, Job>()
@@ -203,6 +210,34 @@ class AiEngine(private val vault: Vault) {
         }
     }
 
+    /** 拉取某个服务可用的模型列表（GET {baseUrl}/models）；失败是带可读信息的 AiException。 */
+    suspend fun listModels(baseUrl: String, apiKey: String, builtin: Boolean = false): Result<List<String>> =
+        withContext(Dispatchers.IO) { AiClient.listModels(baseUrl, apiKey, builtin) }
+
+    suspend fun listModels(service: AiService): Result<List<String>> =
+        withContext(Dispatchers.IO) { AiClient.listModels(service) }
+
+    /* ------------------------------------------------------------------ AI 工作区（MCP 应用与文件柜） */
+
+    fun observeMcpSettings(aiMemberId: Long): Flow<List<AiMcpSetting>> = mcpSettingDao.observeForAi(aiMemberId)
+
+    fun observeMcpLogs(aiMemberId: Long, limit: Int = 40): Flow<List<AiMcpLog>> = mcpLogDao.observeRecent(aiMemberId, limit)
+
+    suspend fun setMcpServerEnabled(aiMemberId: Long, serverId: String, enabled: Boolean) = withContext(Dispatchers.IO) {
+        mcpSettingDao.upsert(AiMcpSetting(aiMemberId = aiMemberId, serverId = serverId, enabled = enabled))
+    }
+
+    suspend fun isMcpServerEnabled(aiMemberId: Long, serverId: String): Boolean =
+        withContext(Dispatchers.IO) { isServerEnabled(aiMemberId, serverId) }
+
+    suspend fun listWorkspaceFiles(aiMemberId: Long): List<WorkspaceFile> = withContext(Dispatchers.IO) {
+        runCatching { AiFileWorkspace.list(vault.aiWorkspaceRoot(aiMemberId)) }.getOrDefault(emptyList())
+    }
+
+    suspend fun readWorkspaceFile(aiMemberId: Long, name: String): Result<WorkspaceRead> = withContext(Dispatchers.IO) {
+        AiFileWorkspace.readForPreview(vault.aiWorkspaceRoot(aiMemberId), name)
+    }
+
     /* ------------------------------------------------------------------ 人设与配置 */
 
     fun observeProfile(memberId: Long): Flow<AiProfile?> = profileDao.observe(memberId)
@@ -324,6 +359,9 @@ class AiEngine(private val vault: Vault) {
         runCatching { extrasDao.deleteRelationStatesForMember(memberId) }
         runCatching { extrasDao.deleteScheduledForMember(memberId) }
         runCatching { extrasDao.deleteGroupStatesForMember(memberId) }
+        runCatching { extrasDao.deleteMcpSettingsForMember(memberId) }
+        runCatching { extrasDao.deleteMcpLogsForMember(memberId) }
+        runCatching { vault.aiWorkspaceRoot(memberId).deleteRecursively() }
     }
 
     /** 应用启动/进入 Ready 后调用：补生成被杀 App 时没来得及回的轮次（超过 24 小时不再补）。 */
@@ -517,8 +555,8 @@ class AiEngine(private val vault: Vault) {
         val endpoint = resolveEndpoint(aiMember.id)
             ?: return GenResult.Fail("还没配好模型服务。切到 AI 身份，在「我 → 设置 → AI 设置」里填好服务地址和密钥，再来找 TA。")
         val history = humanStore.allMessages(key.convId)
-        val chatMessages = AiPrompt.buildChatMessages(history, aiContact.id)
-        if (chatMessages.isEmpty()) return GenResult.Abort
+        val context = AiPrompt.buildPrivateContext(history, aiContact.id)
+        if (context.messages.isEmpty()) return GenResult.Abort
         val now = ZonedDateTime.now()
         val outside = !AiRules.isWithinActiveHours(now.toLocalTime(), profile.activeStart, profile.activeEnd)
         val memory = runCatching { memoryDao.byKey(aiMember.id, humanMember.id) }.getOrNull()
@@ -527,32 +565,56 @@ class AiEngine(private val vault: Vault) {
         val expressions = runCatching { expressionDao.allForPair(aiMember.id, humanMember.id) }.getOrNull().orEmpty()
         val random = Random()
         val expression = ExpressionRules.pick(expressions, state?.lastExpressionId ?: 0L, random)
-        val system = AiPrompt.buildSystemPrompt(profile, aiMember, humanMember, now, outside, memory, expression, affection)
-        val messages = listOf(ChatMessage("system", system)) + chatMessages
+        val aiStore = vault.openWorld(aiMember)
+        val enabledServers = enabledServerIds(aiMember.id)
+        val tools = if (endpoint.mode == AiDefaults.MODE_AGENT) emptyList() else McpRegistry.toolDefs(enabledServers)
+        val visionAllowed = profile.visionEnabled && !isVisionUnsupported(endpoint)
+        val mcpNote = if (endpoint.mode == AiDefaults.MODE_AGENT) "" else AiPrompt.buildWorkspaceNote(enabledServers)
+        val system = AiPrompt.buildSystemPrompt(
+            profile = profile,
+            aiMember = aiMember,
+            humanMember = humanMember,
+            now = now,
+            outsideActiveHours = outside,
+            memory = memory,
+            expression = expression,
+            affection = affection,
+            visionEnabled = visionAllowed,
+            mcpNote = mcpNote,
+        )
+        val mcpCtx = buildMcpContext(
+            aiMember = aiMember,
+            worldOwner = humanMember,
+            aiStore = aiStore,
+            worldStore = humanStore,
+            conversationId = key.convId,
+            groupId = null,
+            refs = context.refs,
+        )
+        val messages = buildVisionMessages(context, humanStore, visionAllowed)
         val started = System.currentTimeMillis()
-        val raw = try {
-            AiClient.chat(endpoint, messages)
-        } catch (e: AiException) {
-            return GenResult.Fail(e.userMessage(endpoint.mode == AiDefaults.MODE_AGENT))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            return GenResult.Fail("生成回复时出了点问题，请点重试")
+        val raw = when (val outcome = chatWithTools(endpoint, system, messages, mcpCtx, tools, maxTokens = null)) {
+            is ModelOutcome.Fail -> return GenResult.Fail(outcome.reason)
+            is ModelOutcome.Ok -> outcome.text
         }
         val elapsed = System.currentTimeMillis() - started
         val allowEmoji = AiRules.personaAllowsEmoji(profile.persona)
-        val bubbles = AiRules.splitBubbles(raw, profile.replyLength, allowEmoji, outside)
-        if (bubbles.isEmpty()) return GenResult.Fail("模型没有返回内容")
         val lastHumanText = AiPrompt.lastHumanText(history)
         val quoteText = if (AiRules.shouldQuote(profile.quoteReply, lastHumanText != null, random)) {
             AiRules.quoteExcerpt(lastHumanText.orEmpty())
         } else {
             ""
         }
-        val finalBubbles = bubbles.mapIndexed { index, text ->
-            val typo = AiRules.applyTypos(text, profile.typoLevel, random)
-            ReplyBubble(text = typo.ifBlank { text }, quote = if (index == 0) quoteText else "")
-        }.filter { it.text.isNotBlank() }
+        val finalBubbles = buildReplyBubbles(
+            raw = raw,
+            profile = profile,
+            outside = outside,
+            allowEmoji = allowEmoji,
+            random = random,
+            quoteText = quoteText,
+            maxBubblesOverride = null,
+            aiStore = aiStore,
+        )
         if (finalBubbles.isEmpty()) return GenResult.Fail("模型没有返回内容")
         if (expression != null) {
             runCatching {
@@ -560,6 +622,357 @@ class AiEngine(private val vault: Vault) {
             }
         }
         return GenResult.Ok(finalBubbles, elapsed)
+    }
+
+    /* ------------------------------------------------------------------ 看图 / MCP 工具循环 / 表情标记 */
+
+    private sealed interface ModelOutcome {
+        data class Ok(val text: String) : ModelOutcome
+        data class Fail(val reason: String) : ModelOutcome
+    }
+
+    private fun endpointKey(endpoint: AiEndpoint): String =
+        "${endpoint.baseUrl.trim()}|${endpoint.model.trim()}|${endpoint.mode}"
+
+    private fun isToolsUnsupported(endpoint: AiEndpoint): Boolean =
+        toolsUnsupportedEndpoints.contains(endpointKey(endpoint))
+
+    private fun isVisionUnsupported(endpoint: AiEndpoint): Boolean =
+        visionUnsupportedEndpoints.contains(endpointKey(endpoint))
+
+    private fun isToolsUnsupportedError(e: AiException): Boolean {
+        if (e.kind != AiException.Kind.HTTP) return false
+        val d = e.detail.lowercase()
+        val mentions = d.contains("tool") || d.contains("function") ||
+            d.contains("unsupported") || d.contains("not support") || d.contains("not supported") ||
+            d.contains("unknown field") || d.contains("不支持")
+        val statusOk = e.httpCode == 0 || e.httpCode in 400..499 || e.httpCode == 501
+        return mentions && statusOk
+    }
+
+    private fun isVisionUnsupportedError(e: AiException): Boolean {
+        if (e.kind != AiException.Kind.HTTP) return false
+        val d = e.detail.lowercase()
+        if (e.httpCode == 400 || e.httpCode == 415 || e.httpCode == 422 || e.httpCode == 501) return true
+        return d.contains("image") || d.contains("vision") || d.contains("multimodal") ||
+            d.contains("image_url") || d.contains("不支持")
+    }
+
+    /** 调模型：图片/工具不被端点支持时自动降级重试一次，并记住该端点本次进程内降级。 */
+    private suspend fun callModel(
+        endpoint: AiEndpoint,
+        messages: List<ChatMessage>,
+        tools: List<McpToolDef>,
+        maxTokens: Int?,
+    ): AiCompletion {
+        val key = endpointKey(endpoint)
+        var useTools = if (isToolsUnsupported(endpoint)) emptyList() else tools
+        var vision = !isVisionUnsupported(endpoint)
+        var attempt = 0
+        while (true) {
+            attempt++
+            val sendMessages = if (vision) {
+                messages
+            } else {
+                messages.map { if (it.images.isEmpty()) it else it.copy(images = emptyList()) }
+            }
+            try {
+                return AiClient.complete(endpoint, sendMessages, useTools, maxTokens)
+            } catch (e: AiException) {
+                if (attempt <= 2 && useTools.isNotEmpty() && isToolsUnsupportedError(e)) {
+                    toolsUnsupportedEndpoints.add(key)
+                    useTools = emptyList()
+                    continue
+                }
+                if (attempt <= 2 && vision && sendMessages.any { it.images.isNotEmpty() } && isVisionUnsupportedError(e)) {
+                    visionUnsupportedEndpoints.add(key)
+                    vision = false
+                    continue
+                }
+                throw e
+            }
+        }
+    }
+
+    /**
+     * 调模型并静默处理原生 tool_calls：支持一轮多个调用、最多 [MAX_TOOL_ROUNDS] 轮工具循环；
+     * 工具调用过程不出现在聊天气泡里，只写调用日志；最终返回模型文本。
+     */
+    private suspend fun chatWithTools(
+        endpoint: AiEndpoint,
+        system: String,
+        contextMessages: List<ChatMessage>,
+        mcpCtx: McpContext?,
+        tools: List<McpToolDef>,
+        maxTokens: Int?,
+    ): ModelOutcome {
+        val messages = ArrayList<ChatMessage>()
+        messages += ChatMessage("system", system)
+        messages += contextMessages
+        val toolsAvailable = endpoint.mode != AiDefaults.MODE_AGENT && tools.isNotEmpty() && !isToolsUnsupported(endpoint)
+        var round = 0
+        while (true) {
+            val allowTools = toolsAvailable && round < MAX_TOOL_ROUNDS
+            val reply = try {
+                callModel(endpoint, messages, if (allowTools) tools else emptyList(), maxTokens)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: AiException) {
+                return ModelOutcome.Fail(e.userMessage(endpoint.mode == AiDefaults.MODE_AGENT))
+            } catch (e: Exception) {
+                return ModelOutcome.Fail("生成回复时出了点问题，请点重试")
+            }
+            if (reply.toolCalls.isEmpty()) {
+                if (reply.content.isBlank()) return ModelOutcome.Fail("模型没有返回内容")
+                return ModelOutcome.Ok(reply.content)
+            }
+            if (!allowTools || mcpCtx == null) {
+                return if (reply.content.isNotBlank()) {
+                    ModelOutcome.Ok(reply.content)
+                } else {
+                    ModelOutcome.Fail("模型没有返回内容")
+                }
+            }
+            messages += ChatMessage(role = "assistant", content = reply.content, toolCalls = reply.toolCalls)
+            for (call in reply.toolCalls) {
+                val result = executeToolCall(mcpCtx, call)
+                messages += ChatMessage(role = "tool", content = result, toolCallId = call.id)
+            }
+            round++
+        }
+    }
+
+    private suspend fun executeToolCall(ctx: McpContext, call: AiToolCall): String {
+        val mapped = McpRegistry.parseFunctionName(call.name)
+            ?: return McpResult.error("未知工具：${call.name}")
+        val (serverId, toolName) = mapped
+        val spec = McpRegistry.findTool(serverId, toolName)
+            ?: return McpResult.error("未知工具：${call.name}")
+        val enabled = runCatching { isServerEnabled(ctx.aiMember.id, serverId) }.getOrDefault(false)
+        if (!enabled) return McpResult.error("应用「$serverId」未启用")
+        val args = try {
+            McpArgs.parse(call.arguments)
+        } catch (e: Exception) {
+            val result = McpResult.error(e.message ?: "工具参数不合法")
+            runCatching { logMcpCall(ctx.aiMember.id, serverId, toolName, call.arguments, result) }
+            return result
+        }
+        val result = try {
+            spec.execute(ctx, args)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            McpResult.error("工具执行失败：${e.message ?: "未知错误"}")
+        }
+        runCatching { logMcpCall(ctx.aiMember.id, serverId, toolName, call.arguments, result) }
+        return result
+    }
+
+    private suspend fun logMcpCall(aiId: Long, serverId: String, toolName: String, argsRaw: String, resultRaw: String) {
+        mcpLogDao.insert(
+            AiMcpLog(
+                aiMemberId = aiId,
+                serverId = serverId,
+                toolName = toolName,
+                argsSummary = McpArgs.summarize(argsRaw, 120),
+                resultSummary = McpArgs.summarize(resultRaw, 160),
+                createdAt = System.currentTimeMillis(),
+            ),
+        )
+        mcpLogDao.prune(aiId, 200)
+    }
+
+    private suspend fun isServerEnabled(aiMemberId: Long, serverId: String): Boolean =
+        mcpSettingDao.byKey(aiMemberId, serverId)?.enabled ?: true
+
+    private suspend fun enabledServerIds(aiMemberId: Long): Set<String> {
+        val rows = runCatching { mcpSettingDao.allForAi(aiMemberId) }.getOrNull().orEmpty()
+            .associate { it.serverId to it.enabled }
+        return McpRegistry.servers.map { it.id }.filter { rows[it] ?: true }.toSet()
+    }
+
+    private fun selectVisionRefs(messages: List<ContextMessage>): Set<String> {
+        val selected = LinkedHashSet<String>()
+        // 本轮必带：末尾连续的人类消息里的图片/表情
+        var i = messages.size - 1
+        while (i >= 0 && messages[i].role == "user") {
+            messages[i].attachments.forEach { att ->
+                if ((att.kind == Message.KIND_IMAGE || att.kind == Message.KIND_STICKER) &&
+                    selected.size < AiVision.MAX_VISION_IMAGES
+                ) {
+                    selected += att.ref
+                }
+            }
+            i--
+        }
+        // 再补最近的图片/表情，总数不超过上限
+        for (index in messages.indices.reversed()) {
+            val m = messages[index]
+            if (m.role != "user") continue
+            m.attachments.asReversed().forEach { att ->
+                if ((att.kind == Message.KIND_IMAGE || att.kind == Message.KIND_STICKER) &&
+                    selected.size < AiVision.MAX_VISION_IMAGES
+                ) {
+                    selected += att.ref
+                }
+            }
+            if (selected.size >= AiVision.MAX_VISION_IMAGES) break
+        }
+        return selected
+    }
+
+    private fun encodeAttachment(att: ContextAttachment, store: MemberStore): String? {
+        if (att.kind == Message.KIND_STICKER && att.builtinId != null) {
+            val builtin = builtinSticker(att.builtinId) ?: return null
+            return AiVision.encodeBuiltin(builtin)
+        }
+        val media = att.media ?: return null
+        return AiVision.encodeFile(store.mediaFile(media))
+    }
+
+    private suspend fun buildVisionMessages(
+        context: BuiltChatContext,
+        worldStore: MemberStore,
+        visionAllowed: Boolean,
+    ): List<ChatMessage> = withContext(Dispatchers.IO) {
+        val selected = if (visionAllowed) selectVisionRefs(context.messages) else emptySet()
+        val cache = HashMap<String, String?>()
+        context.messages.map { msg ->
+            val images = if (msg.role == "user" && selected.isNotEmpty()) {
+                msg.attachments
+                    .filter { it.ref in selected && it.kind != Message.KIND_FILE }
+                    .mapNotNull { att ->
+                        if (cache.containsKey(att.ref)) {
+                            cache[att.ref]
+                        } else {
+                            val encoded = encodeAttachment(att, worldStore)
+                            cache[att.ref] = encoded
+                            encoded
+                        }
+                    }
+            } else {
+                emptyList()
+            }
+            ChatMessage(role = msg.role, content = msg.text, images = images)
+        }
+    }
+
+    private fun buildMcpContext(
+        aiMember: Member,
+        worldOwner: Member,
+        aiStore: MemberStore,
+        worldStore: MemberStore,
+        conversationId: Long?,
+        groupId: Long?,
+        refs: Map<String, ContextAttachment>,
+    ): McpContext {
+        val mapped = LinkedHashMap<String, RefFile>()
+        for ((ref, att) in refs) {
+            if (att.kind == Message.KIND_STICKER && att.builtinId != null) {
+                val builtin = builtinSticker(att.builtinId) ?: continue
+                val file = AiVision.ensureBuiltinFile(builtin, vault.aiRefsCacheDir())
+                if (file != null) mapped[ref] = RefFile(ref, file, builtin.name, att.kind, att.builtinId)
+            } else {
+                val media = att.media ?: continue
+                mapped[ref] = RefFile(ref, worldStore.mediaFile(media), att.name, att.kind)
+            }
+        }
+        return McpContext(
+            aiMember = aiMember,
+            worldOwner = worldOwner,
+            aiStore = aiStore,
+            worldStore = worldStore,
+            conversationId = conversationId,
+            groupId = groupId,
+            refs = mapped,
+            workspaceRoot = vault.aiWorkspaceRoot(aiMember.id),
+        )
+    }
+
+    /**
+     * 把模型输出整理成最终气泡：解析 [表情:ref] 标记，表情最多 1 个、无效 ref 忽略；
+     * 文字仍走原有的 markdown 清理、分段、错别字与引用逻辑。
+     */
+    private suspend fun buildReplyBubbles(
+        raw: String,
+        profile: AiProfile,
+        outside: Boolean,
+        allowEmoji: Boolean,
+        random: Random,
+        quoteText: String,
+        maxBubblesOverride: Int?,
+        aiStore: MemberStore,
+    ): List<ReplyBubble> {
+        val maxBubbles = maxBubblesOverride ?: AiRules.maxBubbles(profile.replyLength, outside)
+        val parts = StickerMarkers.extract(raw)
+        val hasStickerMarker = parts.any { it is StickerPart.Sticker }
+        if (!hasStickerMarker) {
+            var bubbles = AiRules.splitBubbles(raw, profile.replyLength, allowEmoji, outside)
+            if (maxBubblesOverride != null && bubbles.size > maxBubbles) bubbles = bubbles.take(maxBubbles)
+            if (bubbles.isEmpty()) return emptyList()
+            return bubbles.mapIndexed { index, text ->
+                val typo = AiRules.applyTypos(text, profile.typoLevel, random)
+                ReplyBubble(text = typo.ifBlank { text }, quote = if (index == 0) quoteText else "")
+            }.filter { it.text.isNotBlank() }
+        }
+        data class Item(val bubble: ReplyBubble, val sticker: Boolean)
+        val flat = ArrayList<Item>()
+        var stickerUsed = false
+        for (part in parts) {
+            when (part) {
+                is StickerPart.Text -> {
+                    AiRules.splitBubbles(part.text, profile.replyLength, allowEmoji, outside).forEach { piece ->
+                        flat += Item(ReplyBubble(text = piece), sticker = false)
+                    }
+                }
+                is StickerPart.Sticker -> {
+                    if (stickerUsed) continue
+                    val builtin = StickerMarkers.resolveBuiltin(part.ref)
+                    if (builtin != null) {
+                        stickerUsed = true
+                        flat += Item(ReplyBubble(text = "", stickerBuiltinId = builtin.id), sticker = true)
+                    } else {
+                        val id = StickerMarkers.customId(part.ref)
+                        if (id != null) {
+                            val sticker = runCatching { aiStore.stickerById(id) }.getOrNull()
+                            if (sticker != null && aiStore.stickerFile(sticker.file).isFile) {
+                                stickerUsed = true
+                                flat += Item(ReplyBubble(text = "", stickerId = sticker.id), sticker = true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (flat.isEmpty()) return emptyList()
+        val stickerCount = flat.count { it.sticker }
+        val maxText = (maxBubbles - stickerCount).coerceAtLeast(1)
+        val textIndices = flat.indices.filter { !flat[it].sticker }
+        if (textIndices.size > maxText) {
+            val keepIdx = textIndices[maxText - 1]
+            val merged = textIndices.drop(maxText - 1).joinToString(" ") { flat[it].bubble.text }
+            val tailStickers = flat.drop(keepIdx + 1).filter { it.sticker }
+            while (flat.size > keepIdx) flat.removeAt(flat.size - 1)
+            flat += Item(ReplyBubble(text = merged), sticker = false)
+            flat += tailStickers
+        }
+        val out = ArrayList<ReplyBubble>()
+        var quoteAssigned = false
+        for (item in flat) {
+            if (item.sticker) {
+                val quote = if (!quoteAssigned) quoteText else ""
+                quoteAssigned = true
+                out += item.bubble.copy(quote = quote)
+            } else {
+                val text = item.bubble.text
+                if (text.isBlank()) continue
+                val typo = AiRules.applyTypos(text, profile.typoLevel, random).ifBlank { text }
+                val quote = if (!quoteAssigned) quoteText else ""
+                quoteAssigned = true
+                out += ReplyBubble(text = typo, quote = quote)
+            }
+        }
+        return out
     }
 
     /** @return 成功发出的气泡文字；null 表示中止/失败。 */
@@ -575,7 +988,7 @@ class AiEngine(private val vault: Vault) {
         val sent = mutableListOf<String>()
         while (index < plan.size) {
             val bubble = plan[index]
-            if (bubble.text.isBlank()) {
+            if (bubble.text.isBlank() && !bubble.isSticker) {
                 index++
                 pendingDao.setSentCount(rowId, index)
                 continue
@@ -606,7 +1019,9 @@ class AiEngine(private val vault: Vault) {
             }
             val profile = profileDao.byMemberId(key.aiId) ?: ensureProfile(key.aiId)
             val outside = !AiRules.isWithinActiveHours(ZonedDateTime.now().toLocalTime(), profile.activeStart, profile.activeEnd)
-            val wait = if (index == 0) {
+            val wait = if (bubble.isSticker) {
+                if (index == 0) 300L else AiRules.bubbleGapMs(profile.typingSpeed, outside, random) + 300L
+            } else if (index == 0) {
                 AiRules.firstBubbleDelayMs(bubble.text, profile.typingSpeed, outside, elapsedForFirst)
             } else {
                 AiRules.bubbleGapMs(profile.typingSpeed, outside, random) +
@@ -639,11 +1054,41 @@ class AiEngine(private val vault: Vault) {
             }
             val createdAt = System.currentTimeMillis()
             val unread = !vault.isViewingConversation(key.humanId, key.convId)
+            val content: Content = if (bubble.isSticker) {
+                val builtinId = bubble.stickerBuiltinId
+                if (builtinId != null) {
+                    Content.Sticker(builtinId = builtinId)
+                } else {
+                    val stickerId = bubble.stickerId
+                    val aiWorldStore = vault.openWorld(aiFresh)
+                    val sticker = stickerId?.let { runCatching { aiWorldStore.stickerById(it) }.getOrNull() }
+                    val source = sticker?.let { aiWorldStore.stickerFile(it.file) }
+                    if (sticker == null || source == null || !source.isFile) {
+                        // 表情被删掉了：跳过这一条，不影响文字
+                        index++
+                        pendingDao.setSentCount(rowId, index)
+                        continue
+                    }
+                    val ext = source.extension.lowercase().ifEmpty { "jpg" }
+                    val targetName = "${java.util.UUID.randomUUID()}.$ext"
+                    val target = freshStore.stickerFile(targetName)
+                    target.parentFile?.mkdirs()
+                    runCatching { source.copyTo(target, overwrite = true) }.getOrNull()
+                        ?: run {
+                            index++
+                            pendingDao.setSentCount(rowId, index)
+                            continue
+                        }
+                    Content.Sticker(file = target)
+                }
+            } else {
+                Content.Text(bubble.text)
+            }
             val inserted = try {
                 freshStore.insert(
                     conversationId = key.convId,
                     senderContactId = freshContact.id,
-                    content = Content.Text(bubble.text),
+                    content = content,
                     createdAt = createdAt,
                     unread = unread,
                     quoteText = bubble.quote,
@@ -656,7 +1101,7 @@ class AiEngine(private val vault: Vault) {
             }
             runCatching { vault.mirrorMessageFrom(humanFresh, freshStore, inserted) }
                 .onFailure { Log.w(TAG, "mirror ai reply failed", it) }
-            sent += bubble.text
+            sent += if (bubble.isSticker) "[表情]" else bubble.text
             index++
             pendingDao.setSentCount(rowId, index)
         }
@@ -669,6 +1114,8 @@ class AiEngine(private val vault: Vault) {
             arr.put(JSONObject().apply {
                 put("text", bubble.text)
                 put("quote", bubble.quote)
+                bubble.stickerBuiltinId?.let { put("stickerBuiltin", it) }
+                bubble.stickerId?.let { put("stickerId", it) }
             })
         }
         return arr.toString()
@@ -679,7 +1126,13 @@ class AiEngine(private val vault: Vault) {
         (0 until arr.length()).mapNotNull { i ->
             val obj = arr.optJSONObject(i) ?: return@mapNotNull null
             val text = obj.optString("text")
-            if (text.isBlank()) null else ReplyBubble(text = text, quote = obj.optString("quote"))
+            val builtin = obj.optString("stickerBuiltin").ifBlank { null }
+            val stickerId = if (obj.has("stickerId")) obj.optLong("stickerId").takeIf { it > 0L } else null
+            if (text.isBlank() && builtin == null && stickerId == null) {
+                null
+            } else {
+                ReplyBubble(text = text, quote = obj.optString("quote"), stickerBuiltinId = builtin, stickerId = stickerId)
+            }
         }
     } catch (e: Exception) {
         emptyList()
@@ -1798,15 +2251,23 @@ class AiEngine(private val vault: Vault) {
         val affection = affectionDao.byKey(ai.id, speaker.id)
         val state = getState(ai.id, speaker.id)
         val expressions = expressionDao.allForPair(ai.id, speaker.id)
-        val expression = ExpressionRules.pick(expressions, state.lastExpressionId, Random())
+        val random = Random()
+        val expression = ExpressionRules.pick(expressions, state.lastExpressionId, random)
         val history = store.groupMessages(groupId)
         val contacts = store.allContacts().associate { it.id to it.name }
         val memberContacts = store.groupMemberIds(groupId).mapNotNull { store.contact(it) }
         val memberNames = (listOf(worldOwner.name) + memberContacts.filter { it.id != contact.id }.map { it.name })
             .distinct()
             .ifEmpty { listOf(worldOwner.name) }
+        val context = AiPrompt.buildGroupContext(history, contact.id, worldOwner.name, contacts, AiPrompt.GROUP_HISTORY_LIMIT)
+        if (context.messages.isEmpty()) return false
         val now = ZonedDateTime.now()
         val outside = !AiRules.isWithinActiveHours(now.toLocalTime(), profile.activeStart, profile.activeEnd)
+        val aiStore = vault.openWorld(aiFresh)
+        val enabledServers = enabledServerIds(ai.id)
+        val tools = if (endpoint.mode == AiDefaults.MODE_AGENT) emptyList() else McpRegistry.toolDefs(enabledServers)
+        val visionAllowed = profile.visionEnabled && !isVisionUnsupported(endpoint)
+        val mcpNote = if (endpoint.mode == AiDefaults.MODE_AGENT) "" else AiPrompt.buildWorkspaceNote(enabledServers)
         val system = buildString {
             appendLine(
                 AiPrompt.buildGroupSystemPrompt(
@@ -1820,6 +2281,8 @@ class AiEngine(private val vault: Vault) {
                     memory = memory,
                     expression = expression,
                     affection = affection,
+                    visionEnabled = visionAllowed,
+                    mcpNote = mcpNote,
                 ),
             )
             appendLine()
@@ -1829,44 +2292,83 @@ class AiEngine(private val vault: Vault) {
                 appendLine("你没有被点名，只是看到大家聊天，想克制地插一句很短的话（只发 1 条），不要抢话，不要每次说话都插嘴。")
             }
         }
-        val chatMessages = AiPrompt.buildGroupChatMessages(history, contact.id, worldOwner.name, contacts, AiPrompt.GROUP_HISTORY_LIMIT)
-        val messages = listOf(ChatMessage("system", system)) + chatMessages
+        val mcpCtx = buildMcpContext(
+            aiMember = aiFresh,
+            worldOwner = worldOwner,
+            aiStore = aiStore,
+            worldStore = store,
+            conversationId = null,
+            groupId = groupId,
+            refs = context.refs,
+        )
+        val messages = buildVisionMessages(context, store, visionAllowed)
         val started = System.currentTimeMillis()
-        val raw = try {
-            AiClient.chat(endpoint, messages, maxTokens = 300)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "group reply failed: ${e.message}")
-            return false
+        val raw = when (
+            val outcome = chatWithTools(
+                endpoint = endpoint,
+                system = system,
+                contextMessages = messages,
+                mcpCtx = mcpCtx,
+                tools = tools,
+                maxTokens = if (tools.isNotEmpty()) 600 else 300,
+            )
+        ) {
+            is ModelOutcome.Fail -> {
+                Log.w(TAG, "group reply failed: ${outcome.reason}")
+                return false
+            }
+            is ModelOutcome.Ok -> outcome.text
         }
         val elapsed = System.currentTimeMillis() - started
         val allowEmoji = AiRules.personaAllowsEmoji(profile.persona)
-        var bubbles = AiRules.splitBubbles(raw, profile.replyLength, allowEmoji, outside)
-        if (bubbles.isEmpty()) return false
         val maxCount = if (called) 2 else 1
-        if (bubbles.size > maxCount) bubbles = bubbles.take(maxCount)
-        val random = Random()
-        bubbles = bubbles.map {
-            val typo = AiRules.applyTypos(it, profile.typoLevel, random)
-            typo.ifBlank { it }
-        }.filter { it.isNotBlank() }
+        val bubbles = buildReplyBubbles(
+            raw = raw,
+            profile = profile,
+            outside = outside,
+            allowEmoji = allowEmoji,
+            random = random,
+            quoteText = "",
+            maxBubblesOverride = maxCount,
+            aiStore = aiStore,
+        )
         if (bubbles.isEmpty()) return false
         var sentCount = 0
-        for ((index, text) in bubbles.withIndex()) {
+        for ((index, bubble) in bubbles.withIndex()) {
             val freshStore = vault.openWorld(worldOwner)
             val freshGroup = freshStore.group(groupId) ?: break
             val freshContact = freshStore.contactByMemberId(ai.id) ?: break
             val freshDefault = freshGroup.isDefault || freshGroup.syncKey == Group.DEFAULT_SYNC_KEY
             if (!freshDefault && freshContact.id !in freshStore.groupMemberIds(groupId)) break
-            val wait = if (index == 0) {
-                AiRules.firstBubbleDelayMs(text, profile.typingSpeed, outside, elapsed)
+            val wait = if (bubble.isSticker) {
+                if (index == 0) 300L else AiRules.bubbleGapMs(profile.typingSpeed, outside, random) + 300L
+            } else if (index == 0) {
+                AiRules.firstBubbleDelayMs(bubble.text, profile.typingSpeed, outside, elapsed)
             } else {
                 AiRules.bubbleGapMs(profile.typingSpeed, outside, random) +
-                    AiRules.typingDelayMs(text, profile.typingSpeed, outside)
+                    AiRules.typingDelayMs(bubble.text, profile.typingSpeed, outside)
             }
             if (wait > 0) delay(wait)
-            val sent = vault.sendGroupFromWorld(worldOwner, groupId, freshContact.id, Content.Text(text), unread = true)
+            val content: Content = if (bubble.isSticker) {
+                val builtinId = bubble.stickerBuiltinId
+                if (builtinId != null) {
+                    Content.Sticker(builtinId = builtinId)
+                } else {
+                    val stickerId = bubble.stickerId
+                    val sticker = stickerId?.let { runCatching { aiStore.stickerById(it) }.getOrNull() }
+                    val source = sticker?.let { aiStore.stickerFile(it.file) }
+                    if (sticker == null || source == null || !source.isFile) continue
+                    val ext = source.extension.lowercase().ifEmpty { "jpg" }
+                    val targetName = "${java.util.UUID.randomUUID()}.$ext"
+                    val target = freshStore.stickerFile(targetName)
+                    target.parentFile?.mkdirs()
+                    if (runCatching { source.copyTo(target, overwrite = true) }.isFailure) continue
+                    Content.Sticker(file = target)
+                }
+            } else {
+                Content.Text(bubble.text)
+            }
+            val sent = vault.sendGroupFromWorld(worldOwner, groupId, freshContact.id, content, unread = true)
             if (sent != null) sentCount++ else break
         }
         if (sentCount == 0) return false
@@ -1896,6 +2398,8 @@ class AiEngine(private val vault: Vault) {
         const val RECOVERY_MAX_AGE_MS = 24L * 3600 * 1000
         /** 大约每 10 轮整理一次记忆。 */
         const val MEMORY_ROUNDS = 10
+        /** 一次回复里最多连续执行多少轮工具调用（之后强制不带工具再请求一次拿最终文本）。 */
+        const val MAX_TOOL_ROUNDS = 4
         private const val TICK_INTERVAL_MS = 20_000L
         private const val PROACTIVE_CHECK_INTERVAL_MS = 30 * 60_000L
         private const val RETRY_GUARD_MS = 60_000L
