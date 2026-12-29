@@ -457,8 +457,8 @@ fun AiSettingsScreen(
                     ) { checked -> update({ it.copy(quoteReply = checked) }) }
                     SwitchRow(
                         "让 AI 看图片",
-                        "开启后，AI 能真正看到你发来的图片和表情（压缩后随请求发往模型服务），知道画面内容和表情含义；" +
-                            "模型或端点不支持图片时会自动降级为只发文字提示并重试一次。默认开。",
+                        "开启后，AI 能真正看到你发来的图片、表情和视频首帧（正常大小原图直发，超过 4MB 才平滑压缩），知道画面内容；" +
+                            "模型或端点明确不支持图片时会自动降级为只发文字提示并重试一次。默认开。",
                         p.visionEnabled,
                     ) { checked -> update({ it.copy(visionEnabled = checked) }) }
                     SwitchRow(

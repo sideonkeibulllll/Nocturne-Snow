@@ -378,17 +378,11 @@ fun SettingsScreen(
                 Panel(Modifier.padding(horizontal = 20.dp).padding(top = 10.dp), padding = 16.dp) {
                     Text("管理员", style = QType.label, color = q.inkSoft)
                     Text(
-                        "只有管理员可以请离成员、调整管理员；至少保留一位管理员。",
+                        "只有管理员可以调整管理员；至少保留一位管理员。",
                         style = QType.small,
                         color = q.inkFaint,
                         modifier = Modifier.padding(top = 4.dp, bottom = 6.dp),
                     )
-                    if (!member.isAdmin) {
-                        InfoBanner(
-                            "只有管理员可以调整管理员",
-                            Modifier.fillMaxWidth().padding(bottom = 6.dp),
-                        )
-                    }
                     members.forEachIndexed { index, m ->
                         if (index > 0) DividerLine()
                         val label = m.name + if (m.id == member.id) "（我）" else ""
@@ -442,49 +436,51 @@ fun SettingsScreen(
                     ) { vault.setGate(it) }
                 }
 
-                // 数据与安全：解包查看被暗存的纯文字
-                SectionTitle("数据与安全", Modifier.padding(horizontal = 4.dp))
-                Panel(Modifier.padding(horizontal = 20.dp), padding = 12.dp) {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 56.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable { confirmKept = true }
-                            .padding(horizontal = 4.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(
-                            Modifier.size(36.dp).clip(CircleShape).background(q.soft),
-                            contentAlignment = Alignment.Center,
+                // 数据与安全：解包查看被暗存的纯文字（仅管理员可见）
+                if (member.isAdmin) {
+                    SectionTitle("数据与安全", Modifier.padding(horizontal = 4.dp))
+                    Panel(Modifier.padding(horizontal = 20.dp), padding = 12.dp) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 56.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { confirmKept = true }
+                                .padding(horizontal = 4.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(QIcons.eye, contentDescription = null, tint = q.primary, modifier = Modifier.size(18.dp))
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            Box(
+                                Modifier.size(36.dp).clip(CircleShape).background(q.soft),
+                                contentAlignment = Alignment.Center,
                             ) {
-                                Text(
-                                    "解包查看已删除的文字",
-                                    style = QType.sub,
-                                    color = q.ink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false),
-                                )
-                                QTag("$keptCount 条", color = q.inkSoft)
+                                Icon(QIcons.eye, contentDescription = null, tint = q.primary, modifier = Modifier.size(18.dp))
                             }
-                            Text(
-                                "删除会话、清空记录或请离成员时，纯文字会悄悄留存；平时不直接显示，解包后才能只读查看",
-                                style = QType.small,
-                                color = q.inkFaint,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        "解包查看已删除的文字",
+                                        style = QType.sub,
+                                        color = q.ink,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    QTag("$keptCount 条", color = q.inkSoft)
+                                }
+                                Text(
+                                    "删除会话、清空记录或请离成员时，纯文字会悄悄留存；平时不直接显示，解包后才能只读查看",
+                                    style = QType.small,
+                                    color = q.inkFaint,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Icon(QIcons.chevronRight, contentDescription = "解包查看", tint = q.inkFaint, modifier = Modifier.size(18.dp))
                         }
-                        Icon(QIcons.chevronRight, contentDescription = "解包查看", tint = q.inkFaint, modifier = Modifier.size(18.dp))
                     }
                 }
 
@@ -622,7 +618,7 @@ fun SettingsScreen(
             }
         }
 
-        if (confirmKept) {
+        if (confirmKept && member.isAdmin) {
             ConfirmDialog(
                 title = "解包查看已删除的文字？",
                 body = "删除会话、清空记录或请离成员时，纯文字会悄悄留存；平时不直接显示，解包后才能只读查看。目前暗存 $keptCount 条。",

@@ -49,6 +49,7 @@ data class SearchMessage(
     val previewText: String
         get() = when (kind) {
             Message.KIND_IMAGE -> "[图片]"
+            Message.KIND_VIDEO -> "[视频] ${(durationMs + 999) / 1000}″"
             Message.KIND_VOICE -> "[语音] ${(durationMs + 999) / 1000}″"
             Message.KIND_STICKER -> "[表情]"
             Message.KIND_FILE -> "[文件] $text"
@@ -358,6 +359,7 @@ class MemberStore(
 
     private fun mediaNameOf(content: Content): String? = when (content) {
         is Content.Image -> houseFile(content.file, "jpg")
+        is Content.Video -> houseFile(content.file, safeFileExtension("v.${content.ext}"))
         is Content.Voice -> houseFile(content.file, "m4a")
         is Content.File -> houseFile(content.file, safeFileExtension(content.name))
         is Content.Sticker -> content.file?.let { houseSticker(it) }
@@ -367,6 +369,7 @@ class MemberStore(
     private fun kindOf(content: Content): String = when (content) {
         is Content.Text -> Message.KIND_TEXT
         is Content.Image -> Message.KIND_IMAGE
+        is Content.Video -> Message.KIND_VIDEO
         is Content.Voice -> Message.KIND_VOICE
         is Content.File -> Message.KIND_FILE
         is Content.Sticker -> Message.KIND_STICKER
@@ -379,7 +382,11 @@ class MemberStore(
         else -> ""
     }
 
-    private fun durationOf(content: Content): Int = (content as? Content.Voice)?.durationMs ?: 0
+    private fun durationOf(content: Content): Int = when (content) {
+        is Content.Voice -> content.durationMs
+        is Content.Video -> content.durationMs
+        else -> 0
+    }
 
     /** 用已经落在自己媒体目录里的文件补全一条占位消息。 */
     suspend fun finalize(messageId: Long, content: Content, createdAt: Long) {
@@ -407,6 +414,7 @@ class MemberStore(
             messages.update(m.copy(kind = kind, media = mediaName, durationMs = durationMs, createdAt = createdAt, status = Message.STATUS_SENT))
             val preview = when (kind) {
                 Message.KIND_IMAGE -> "[图片]"
+                Message.KIND_VIDEO -> "[视频] ${(durationMs + 999) / 1000}″"
                 Message.KIND_VOICE -> "[语音] ${(durationMs + 999) / 1000}″"
                 Message.KIND_STICKER -> "[表情]"
                 Message.KIND_FILE -> "[文件] ${m.text}"
@@ -461,6 +469,7 @@ class MemberStore(
             )
             val preview = when (kind) {
                 Message.KIND_IMAGE -> "[图片]"
+                Message.KIND_VIDEO -> "[视频] ${(durationMs + 999) / 1000}″"
                 Message.KIND_VOICE -> "[语音] ${(durationMs + 999) / 1000}″"
                 Message.KIND_STICKER -> "[表情]"
                 Message.KIND_FILE -> "[文件] $text"
@@ -1107,6 +1116,7 @@ class MemberStore(
 
     private fun groupPreview(kind: String, text: String): String = when (kind) {
         Message.KIND_IMAGE -> "[图片]"
+        Message.KIND_VIDEO -> "[视频]"
         Message.KIND_VOICE -> "[语音]"
         Message.KIND_STICKER -> "[表情]"
         Message.KIND_FILE -> "[文件] $text"
@@ -1549,6 +1559,7 @@ class MemberStore(
         private val SEARCH_KINDS = setOf(
             Message.KIND_TEXT,
             Message.KIND_IMAGE,
+            Message.KIND_VIDEO,
             Message.KIND_VOICE,
             Message.KIND_STICKER,
             Message.KIND_FILE,

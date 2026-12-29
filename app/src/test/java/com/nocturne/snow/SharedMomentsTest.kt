@@ -1,6 +1,7 @@
 package com.nocturne.snow
 
 import com.nocturne.snow.data.SharedMoment
+import com.nocturne.snow.data.canDeleteSharedMoment
 import com.nocturne.snow.data.isSharedMomentVisible
 import com.nocturne.snow.data.parseMomentIds
 import com.nocturne.snow.data.splitSharedMomentMedia
@@ -74,5 +75,27 @@ class SharedMomentsTest {
     fun `media split trims blank lines`() {
         assertEquals(listOf("a.jpg", "b.jpg"), splitSharedMomentMedia("a.jpg\n\n b.jpg \n"))
         assertEquals(emptyList<String>(), splitSharedMomentMedia(""))
+    }
+
+    @Test
+    fun `member authored moment can only be deleted by that member`() {
+        val m = moment(owner = 1L, author = 2L)
+        assertTrue(canDeleteSharedMoment(m, 2L))
+        assertFalse(canDeleteSharedMoment(m, 1L))
+        assertFalse(canDeleteSharedMoment(m, 3L))
+    }
+
+    @Test
+    fun `contact authored moment can only be deleted by world owner`() {
+        val m = moment(owner = 1L, author = null)
+        assertTrue(canDeleteSharedMoment(m, 1L))
+        assertFalse(canDeleteSharedMoment(m, 2L))
+    }
+
+    @Test
+    fun `moment published as another member is not deletable by publisher`() {
+        val m = moment(owner = 1L, author = 2L)
+        assertFalse(canDeleteSharedMoment(m, 1L))
+        assertTrue(canDeleteSharedMoment(m, 2L))
     }
 }

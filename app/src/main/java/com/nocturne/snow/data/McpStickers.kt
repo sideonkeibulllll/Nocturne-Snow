@@ -199,6 +199,47 @@ object StickerMcp {
         execute = { ctx, args -> searchStickers(ctx, args) },
     )
 
+    private val viewImageTool = McpToolSpec(
+        serverId = McpRegistry.SERVER_STICKERS,
+        name = "view_chat_image",
+        displayName = "查看聊天图片",
+        description = "把聊天上下文里的某张图片、表情或视频首帧（用上下文里的引用编号，如 img1、img3、vid1）调出来直接看画面。" +
+            "当轮对方刚发来的图片会自动附给你；想回头看更早的图片、或者确认某张图的内容时用它。图片会直接附在接下来的消息里。",
+        paramsHint = "imageRef",
+        parameters = schema(
+            listOf("imageRef"),
+            "imageRef" to prop("string", "聊天上下文里的引用编号，例如 img1、img2、vid1"),
+        ),
+        execute = { ctx, args -> viewChatImage(ctx, args) },
+    )
+
+    suspend fun viewChatImage(ctx: McpContext, args: Map<String, Any?>): String {
+        val ref = args.str("imageRef")?.trim().orEmpty()
+        if (ref.isEmpty()) return McpResult.error("缺少 imageRef")
+        val refFile = ctx.refs[ref] ?: return McpResult.error(
+            "找不到聊天里的图片引用：$ref" + availableImageRefs(ctx),
+        )
+        if (!refFile.file.isFile) return McpResult.error("引用「$ref」对应的图片文件已经不存在")
+        val isVideo = refFile.kind == Message.KIND_VIDEO
+        val data = if (isVideo) AiVision.firstFrame(refFile.file) else AiVision.encodeFile(refFile.file)
+        if (data == null) return McpResult.error("引用「$ref」的图片没能加载出来")
+        ctx.images += data
+        return McpResult.ok(
+            "ref" to ref,
+            "name" to refFile.name,
+            "kind" to if (isVideo) "video_first_frame" else "image",
+            "attached" to true,
+            "note" to "图片已经附在接下来的消息里，直接看即可",
+        )
+    }
+
+    private fun availableImageRefs(ctx: McpContext): String {
+        val refs = ctx.refs.values
+            .filter { it.kind == Message.KIND_IMAGE || it.kind == Message.KIND_STICKER || it.kind == Message.KIND_VIDEO }
+            .map { it.ref }
+        return if (refs.isEmpty()) "；当前上下文里没有可查看的图片" else "；可用引用：${refs.joinToString("、")}"
+    }
+
     suspend fun describeImage(ctx: McpContext, args: Map<String, Any?>): String {
         val ref = args.str("imageRef")?.trim().orEmpty()
         val description = args.str("description")?.trim().orEmpty()
@@ -264,7 +305,7 @@ object StickerMcp {
     val server: McpServer = McpServer(
         id = McpRegistry.SERVER_STICKERS,
         name = "表情工作区",
-        description = "让 AI 看懂并收藏聊天里的图片/表情，用 BM25 检索内置表情与自己的自定义表情，再在回复里发表情。",
-        tools = listOf(describeTool, searchTool),
+        description = "让 AI 看懂并收藏聊天里的图片/表情，按引用翻看任意历史聊天图片或视频首帧，用 BM25 检索内置表情与自己的自定义表情，再在回复里发表情。",
+        tools = listOf(describeTool, searchTool, viewImageTool),
     )
 }

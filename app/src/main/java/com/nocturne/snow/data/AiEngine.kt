@@ -650,12 +650,18 @@ class AiEngine(private val vault: Vault) {
         return mentions && statusOk
     }
 
+    /**
+     * 判断一次 HTTP 报错是不是「端点不支持图片」。只看错误内容里有没有明确的图片相关提示，
+     * 不再把任意 400/415/422/501 都当成不支持——否则一次无关报错（比如上下文太长）就会让端点一直失明。
+     */
     private fun isVisionUnsupportedError(e: AiException): Boolean {
         if (e.kind != AiException.Kind.HTTP) return false
         val d = e.detail.lowercase()
-        if (e.httpCode == 400 || e.httpCode == 415 || e.httpCode == 422 || e.httpCode == 501) return true
-        return d.contains("image") || d.contains("vision") || d.contains("multimodal") ||
-            d.contains("image_url") || d.contains("不支持")
+        val mentions = d.contains("image") || d.contains("vision") || d.contains("multimodal") ||
+            d.contains("image_url") || d.contains("不支持图片") || d.contains("不支持图像") ||
+            d.contains("不支持该内容类型")
+        if (!mentions) return false
+        return e.httpCode == 0 || e.httpCode in 400..499 || e.httpCode == 501
     }
 
     /** 调模型：图片/工具不被端点支持时自动降级重试一次，并记住该端点本次进程内降级。 */
@@ -738,6 +744,16 @@ class AiEngine(private val vault: Vault) {
                 val result = executeToolCall(mcpCtx, call)
                 messages += ChatMessage(role = "tool", content = result, toolCallId = call.id)
             }
+            // 工具调出来的图片（view_chat_image / read_file 看图）附成一条图片消息，下一轮模型就能真正看到画面
+            val toolImages = mcpCtx.images.toList()
+            mcpCtx.images.clear()
+            if (toolImages.isNotEmpty()) {
+                messages += ChatMessage(
+                    role = "user",
+                    content = "（以下是工具调出来的图片内容，请直接看图后继续）",
+                    images = toolImages.take(MAX_TOOL_IMAGES),
+                )
+            }
             round++
         }
     }
@@ -791,32 +807,17 @@ class AiEngine(private val vault: Vault) {
         return McpRegistry.servers.map { it.id }.filter { rows[it] ?: true }.toSet()
     }
 
+    private fun isVisionAttachment(kind: String): Boolean =
+        kind == Message.KIND_IMAGE || kind == Message.KIND_STICKER || kind == Message.KIND_VIDEO
+
+    /** 上下文里所有人类发来的图片、表情、视频（视频只取首帧）都带上，不再限制张数。 */
     private fun selectVisionRefs(messages: List<ContextMessage>): Set<String> {
         val selected = LinkedHashSet<String>()
-        // 本轮必带：末尾连续的人类消息里的图片/表情
-        var i = messages.size - 1
-        while (i >= 0 && messages[i].role == "user") {
-            messages[i].attachments.forEach { att ->
-                if ((att.kind == Message.KIND_IMAGE || att.kind == Message.KIND_STICKER) &&
-                    selected.size < AiVision.MAX_VISION_IMAGES
-                ) {
-                    selected += att.ref
-                }
-            }
-            i--
-        }
-        // 再补最近的图片/表情，总数不超过上限
-        for (index in messages.indices.reversed()) {
-            val m = messages[index]
+        for (m in messages) {
             if (m.role != "user") continue
-            m.attachments.asReversed().forEach { att ->
-                if ((att.kind == Message.KIND_IMAGE || att.kind == Message.KIND_STICKER) &&
-                    selected.size < AiVision.MAX_VISION_IMAGES
-                ) {
-                    selected += att.ref
-                }
+            m.attachments.forEach { att ->
+                if (isVisionAttachment(att.kind)) selected += att.ref
             }
-            if (selected.size >= AiVision.MAX_VISION_IMAGES) break
         }
         return selected
     }
@@ -827,7 +828,9 @@ class AiEngine(private val vault: Vault) {
             return AiVision.encodeBuiltin(builtin)
         }
         val media = att.media ?: return null
-        return AiVision.encodeFile(store.mediaFile(media))
+        val file = store.mediaFile(media)
+        if (att.kind == Message.KIND_VIDEO) return AiVision.firstFrame(file)
+        return AiVision.encodeFile(file)
     }
 
     private suspend fun buildVisionMessages(
@@ -838,22 +841,33 @@ class AiEngine(private val vault: Vault) {
         val selected = if (visionAllowed) selectVisionRefs(context.messages) else emptySet()
         val cache = HashMap<String, String?>()
         context.messages.map { msg ->
+            var text = msg.text
             val images = if (msg.role == "user" && selected.isNotEmpty()) {
-                msg.attachments
-                    .filter { it.ref in selected && it.kind != Message.KIND_FILE }
-                    .mapNotNull { att ->
-                        if (cache.containsKey(att.ref)) {
-                            cache[att.ref]
-                        } else {
-                            val encoded = encodeAttachment(att, worldStore)
-                            cache[att.ref] = encoded
-                            encoded
-                        }
+                val wanted = msg.attachments.filter { it.ref in selected && isVisionAttachment(it.kind) }
+                val failed = ArrayList<String>()
+                val encoded = wanted.mapNotNull { att ->
+                    val data = if (cache.containsKey(att.ref)) {
+                        cache[att.ref]
+                    } else {
+                        val value = encodeAttachment(att, worldStore)
+                        cache[att.ref] = value
+                        value
                     }
+                    if (data == null) {
+                        failed += att.ref
+                        null
+                    } else {
+                        data
+                    }
+                }
+                if (failed.isNotEmpty()) {
+                    text = text + "\n（系统提示：${failed.joinToString("、") { "#$it" }} 的图片没能加载出来，你看不到画面内容，不要假装看到了。）"
+                }
+                encoded
             } else {
                 emptyList()
             }
-            ChatMessage(role = msg.role, content = msg.text, images = images)
+            ChatMessage(role = msg.role, content = text, images = images)
         }
     }
 
@@ -2400,6 +2414,8 @@ class AiEngine(private val vault: Vault) {
         const val MEMORY_ROUNDS = 10
         /** 一次回复里最多连续执行多少轮工具调用（之后强制不带工具再请求一次拿最终文本）。 */
         const val MAX_TOOL_ROUNDS = 4
+        /** 每轮工具调用最多附给模型多少张图片。 */
+        const val MAX_TOOL_IMAGES = 4
         private const val TICK_INTERVAL_MS = 20_000L
         private const val PROACTIVE_CHECK_INTERVAL_MS = 30 * 60_000L
         private const val RETRY_GUARD_MS = 60_000L

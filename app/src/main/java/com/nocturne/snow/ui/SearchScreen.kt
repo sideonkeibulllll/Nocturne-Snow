@@ -64,6 +64,7 @@ private val SEARCH_FILTERS: List<Pair<String?, String>> = listOf(
     null to "全部",
     Message.KIND_TEXT to "文字",
     Message.KIND_IMAGE to "图片",
+    Message.KIND_VIDEO to "视频",
     Message.KIND_VOICE to "语音",
     Message.KIND_STICKER to "表情",
     Message.KIND_FILE to "文件",

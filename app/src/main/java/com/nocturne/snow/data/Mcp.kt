@@ -9,17 +9,20 @@ import java.security.MessageDigest
  * 所有工具执行结果都是结构化 JSON 字符串（{ok:true,...} / {ok:false,error:"..."}），不抛异常。
  */
 
-/** 聊天上下文里可被工具引用的文件：ref 形如 img1 / file1。 */
+/** 聊天上下文里可被工具引用的文件：ref 形如 img1 / vid1 / file1。 */
 data class RefFile(
     val ref: String,
     val file: File,
     val name: String,
-    /** Message.KIND_IMAGE / KIND_STICKER / KIND_FILE */
+    /** Message.KIND_IMAGE / KIND_VIDEO / KIND_STICKER / KIND_FILE */
     val kind: String,
     val builtinId: String? = null,
 )
 
-/** 一次工具调用的上下文：当前 AI、当前世界、会话/群、可引用的聊天文件与 AI 专属文件柜根目录。 */
+/**
+ * 一次工具调用的上下文：当前 AI、当前世界、会话/群、可引用的聊天文件与 AI 专属文件柜根目录。
+ * 工具需要让模型「看见」图片时，把 data URL 放进 [images]；工具循环会在下一轮请求前把它附成图片消息。
+ */
 data class McpContext(
     val aiMember: Member,
     val worldOwner: Member,
@@ -29,6 +32,7 @@ data class McpContext(
     val groupId: Long? = null,
     val refs: Map<String, RefFile> = emptyMap(),
     val workspaceRoot: File,
+    val images: MutableList<String> = mutableListOf(),
 )
 
 data class McpToolSpec(

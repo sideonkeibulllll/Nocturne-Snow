@@ -7,8 +7,10 @@ import com.nocturne.snow.data.AiException
 import com.nocturne.snow.data.AiFileWorkspace
 import com.nocturne.snow.data.AiProfile
 import com.nocturne.snow.data.AiPrompt
+import com.nocturne.snow.data.AiRules
 import com.nocturne.snow.data.AiToolCall
 import com.nocturne.snow.data.ChatMessage
+import com.nocturne.snow.data.Content
 import com.nocturne.snow.data.GroupMessage
 import com.nocturne.snow.data.McpArgs
 import com.nocturne.snow.data.McpRegistry
@@ -453,6 +455,7 @@ class AiWorkspaceTest {
         assertFalse(stickersOnly.contains("copy_chat_file"))
         val all = AiPrompt.buildWorkspaceNote(McpRegistry.servers.map { it.id }.toSet())
         assertTrue(all.contains("describe_image"))
+        assertTrue(all.contains("view_chat_image"))
         assertTrue(all.contains("copy_chat_file"))
 
         val ai = Member(id = 2, name = "麦麦", isAi = true)
@@ -460,12 +463,43 @@ class AiWorkspaceTest {
         val profile = AiProfile(memberId = 2, persona = "你是麦麦。")
         val now = ZonedDateTime.of(2026, 12, 28, 21, 30, 0, 0, ZoneId.of("Asia/Shanghai"))
         val vision = AiPrompt.buildSystemPrompt(profile, ai, human, now, false, visionEnabled = true, mcpNote = all)
-        assertTrue(vision.contains("你能看到对方发来的图片和表情"))
+        assertTrue(vision.contains("你能看到对方发来的图片"))
+        assertTrue(vision.contains("视频首帧"))
         assertTrue(vision.contains("search_stickers"))
         assertFalse(vision.contains("不要假装看到了具体内容"))
         val blind = AiPrompt.buildSystemPrompt(profile, ai, human, now, false, visionEnabled = false)
         assertTrue(blind.contains("不要假装看到了具体内容"))
         assertFalse(blind.contains("search_stickers"))
+    }
+
+    @Test
+    fun `video messages get vid refs and placeholders`() {
+        val history = listOf(
+            Message(id = 1, conversationId = 1, senderContactId = null, kind = Message.KIND_VIDEO, media = "v.mp4", durationMs = 3000, createdAt = 1),
+            Message(id = 2, conversationId = 1, senderContactId = 5, kind = Message.KIND_TEXT, text = "好看", createdAt = 2),
+        )
+        val ctx = AiPrompt.buildPrivateContext(history, aiContactId = 5)
+        assertEquals(
+            listOf("user" to "[对方发来一段视频#vid1]", "assistant" to "好看"),
+            ctx.messages.map { it.role to it.text },
+        )
+        assertEquals(Message.KIND_VIDEO, ctx.refs["vid1"]?.kind)
+        assertEquals("v.mp4", ctx.refs["vid1"]?.media)
+
+        assertEquals("[对方发来一段视频]", AiRules.incomingPlaceholder(Message.KIND_VIDEO))
+        assertEquals("[你发了一段视频]", AiRules.outgoingPlaceholder(Message.KIND_VIDEO))
+        assertEquals("[视频] 3″", Content.Video(File("v.mp4"), 3000).preview())
+    }
+
+    @Test
+    fun `mcp exposes chat image viewer and file reader image support`() {
+        val viewTool = McpRegistry.findTool(McpRegistry.SERVER_STICKERS, "view_chat_image")
+        assertNotNull(viewTool)
+        assertTrue(viewTool!!.description.contains("img1"))
+        assertNotNull(McpRegistry.findTool(McpRegistry.SERVER_STICKERS, "search_stickers"))
+        val readTool = McpRegistry.findTool(McpRegistry.SERVER_FILES, "read_file")
+        assertNotNull(readTool)
+        assertTrue(readTool!!.description.contains("图片"))
     }
 
     private fun assertThrowsIllegalArgument(block: () -> Unit) {

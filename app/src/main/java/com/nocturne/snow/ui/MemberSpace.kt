@@ -269,7 +269,6 @@ fun MemberSpace(
                         onOpenArchive = { archiveOpen = true },
                         onOpenSearch = { searchOpen = true },
                         onGoContacts = { tab = 1 },
-                        onNewMember = { editor = EditorRequest.NewMember },
                         onNewGroup = { groupCreating = true },
                         vault = vault,
                     )
@@ -483,7 +482,7 @@ fun MemberSpace(
             vault = vault,
             member = member,
             onBack = { settingsOpen = false },
-            onOpenKept = { keptOpen = true },
+            onOpenKept = { if (member.isAdmin) keptOpen = true },
             onOpenAiSettings = { aiSettingsOpen = true },
         )
     }
@@ -517,9 +516,9 @@ fun MemberSpace(
         )
     }
 
-    // 已删除的文字：从设置页解包进入，盖在设置页之上；返回键回到设置页
+    // 已删除的文字：从设置页解包进入，盖在设置页之上；返回键回到设置页（仅管理员可进）
     AnimatedVisibility(
-        visible = keptOpen,
+        visible = keptOpen && member.isAdmin,
         enter = slideInHorizontally(tween(380, easing = QEase.emphasized)) { it } + fadeIn(tween(200)),
         exit = slideOutHorizontally(tween(220, easing = QEase.accel)) { it } + fadeOut(tween(160)),
         modifier = Modifier.fillMaxSize(),
@@ -616,8 +615,6 @@ fun MemberSpace(
                 onSwitchRequest(target)
             },
             onEditMember = { editor = EditorRequest.EditMember(it) },
-            onNewMember = { editor = EditorRequest.NewMember },
-            onNewAiMember = { editor = EditorRequest.NewAiMember },
             onOpenDefaultGroup = {
                 panel = false
                 vault.launch {

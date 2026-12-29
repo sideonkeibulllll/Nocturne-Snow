@@ -14,29 +14,64 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
 
-/** 图片落盘：从相册取到的图压到长边 1920 的 JPEG，再交给成员的媒体目录。 */
+/**
+ * 图片落盘：相册取到的图尽量保留原分辨率（长边上限 2560，超长截图放宽到 4096），
+ * JPEG 质量 90，再交给成员的媒体目录；手机截图基本按原尺寸保存，方便 AI 看清文字。
+ */
 object ImageStore {
 
-    private const val MAX_EDGE = 1920
-    private const val QUALITY = 86
+    private const val MAX_EDGE = 2560
+    private const val TALL_EDGE = 4096
+    private const val TALL_RATIO = 2.2f
+    private const val QUALITY = 90
 
     suspend fun import(context: Context, uri: Uri): File = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         val bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val source = ImageDecoder.createSource(resolver, uri)
             ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                val sample = maxOf(1, maxOf(info.size.width, info.size.height) / MAX_EDGE)
-                decoder.setTargetSampleSize(sample)
+                val w = info.size.width.coerceAtLeast(1)
+                val h = info.size.height.coerceAtLeast(1)
+                val longest = maxOf(w, h)
+                val shortest = minOf(w, h)
+                val limit = if (longest.toFloat() / shortest > TALL_RATIO) TALL_EDGE else MAX_EDGE
+                if (longest > limit) {
+                    val ratio = limit.toFloat() / longest
+                    decoder.setTargetSize(
+                        (w * ratio).toInt().coerceAtLeast(1),
+                        (h * ratio).toInt().coerceAtLeast(1),
+                    )
+                }
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
             }
         } else {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            val w = bounds.outWidth.coerceAtLeast(1)
+            val h = bounds.outHeight.coerceAtLeast(1)
+            val longest = maxOf(w, h)
+            val shortest = minOf(w, h)
+            val limit = if (longest.toFloat() / shortest > TALL_RATIO) TALL_EDGE else MAX_EDGE
+            // 采样后仍不低于目标长边，避免细长图被采成一条
             var sample = 1
-            while (maxOf(bounds.outWidth, bounds.outHeight) / sample > MAX_EDGE) sample *= 2
+            while (longest / (sample * 2) >= limit) sample *= 2
             val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+            val decoded = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
                 ?: throw IOException("无法读取这张图片")
+            val decodedLongest = maxOf(decoded.width, decoded.height)
+            if (decodedLongest > limit) {
+                val ratio = limit.toFloat() / decodedLongest
+                val scaled = Bitmap.createScaledBitmap(
+                    decoded,
+                    (decoded.width * ratio).toInt().coerceAtLeast(1),
+                    (decoded.height * ratio).toInt().coerceAtLeast(1),
+                    true,
+                )
+                if (scaled !== decoded) decoded.recycle()
+                scaled
+            } else {
+                decoded
+            }
         }
         val file = File(context.cacheDir, "img_${UUID.randomUUID()}.jpg")
         FileOutputStream(file).use { out ->

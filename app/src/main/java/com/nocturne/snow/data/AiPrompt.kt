@@ -25,9 +25,9 @@ data class ChatMessage(
 
 /** 聊天上下文里一个可被引用/看图/收藏的附件。 */
 data class ContextAttachment(
-    /** img1 / img2 / file1 …… 在本次上下文里稳定。 */
+    /** img1 / img2 / vid1 / file1 …… 在本次上下文里稳定。 */
     val ref: String,
-    /** Message.KIND_IMAGE / KIND_STICKER / KIND_FILE */
+    /** Message.KIND_IMAGE / KIND_VIDEO / KIND_STICKER / KIND_FILE */
     val kind: String,
     val name: String,
     /** 相对所属成员世界 mediaDir 的路径；内置表情没有文件为 null。 */
@@ -140,9 +140,9 @@ object AiPrompt {
                 appendLine("现在是 $time，在你的活跃时段。")
             }
             if (visionEnabled) {
-                appendLine("你能看到对方发来的图片和表情（会随消息一起发给你），可以自然地根据画面内容回应；文字里的 [对方发来一张图片#imgN]、[对方发来一个表情：名字#imgN] 是图片/表情的引用编号，需要时可以在工具里用 imgN 指代它。")
+                appendLine("你能看到对方发来的图片、表情和视频首帧（会随消息一起发给你），可以自然地根据画面内容回应；文字里的 [对方发来一张图片#imgN]、[对方发来一个表情：名字#imgN]、[对方发来一段视频#vidN] 是引用编号，需要时可以在工具里用这些编号指代它。")
             } else {
-                appendLine("对方发来图片、语音或表情时，用一句自然的话回应，不要假装看到了具体内容。")
+                appendLine("对方发来图片、视频、语音或表情时，用一句自然的话回应，不要假装看到了具体内容。")
             }
             if (mcpNote.isNotBlank()) {
                 appendLine()
@@ -195,9 +195,9 @@ object AiPrompt {
                 appendLine("现在是 $time，在你的活跃时段。")
             }
             if (visionEnabled) {
-                appendLine("群里有人发图片或表情时你能看到画面，可以自然地回应；文字里的 #imgN 是图片/表情的引用编号。")
+                appendLine("群里有人发图片、表情或视频时你能看到画面（视频只看首帧），可以自然地回应；文字里的 #imgN、#vidN 是引用编号。")
             } else {
-                appendLine("群里有人发图片、语音或表情时，用一句自然的话回应，不要假装看到了具体内容。")
+                appendLine("群里有人发图片、视频、语音或表情时，用一句自然的话回应，不要假装看到了具体内容。")
             }
             if (mcpNote.isNotBlank()) {
                 appendLine()
@@ -294,6 +294,7 @@ object AiPrompt {
 
     private class RefCounter {
         var img = 0
+        var vid = 0
         var file = 0
     }
 
@@ -314,6 +315,12 @@ object AiPrompt {
             val ref = "img${++counter.img}"
             val label = if (fromHuman) "对方发来一张图片" else "你发了一张图片"
             val attachment = ContextAttachment(ref, kind, "图片", media, fromAi = !fromHuman)
+            NonText("[$label#$ref]", attachment)
+        }
+        Message.KIND_VIDEO -> {
+            val ref = "vid${++counter.vid}"
+            val label = if (fromHuman) "对方发来一段视频" else "你发了一段视频"
+            val attachment = ContextAttachment(ref, kind, "视频", media, fromAi = !fromHuman)
             NonText("[$label#$ref]", attachment)
         }
         Message.KIND_STICKER -> {
@@ -363,7 +370,7 @@ object AiPrompt {
             if (!fromHuman && !fromAi) continue
             when (m.kind) {
                 Message.KIND_TEXT -> if (m.text.trim().isEmpty()) continue
-                Message.KIND_IMAGE, Message.KIND_VOICE, Message.KIND_STICKER, Message.KIND_FILE -> Unit
+                Message.KIND_IMAGE, Message.KIND_VIDEO, Message.KIND_VOICE, Message.KIND_STICKER, Message.KIND_FILE -> Unit
                 else -> continue
             }
             selected += fromHuman to m
@@ -431,12 +438,12 @@ object AiPrompt {
         sb.appendLine("【AI 工作区与工具】")
         sb.appendLine("你可以调用下面的工具，工具调用过程对用户完全不可见：不要在回复里提工具名、参数、JSON 或「我调用了工具」，只把结果自然用在聊天里。")
         if (McpRegistry.SERVER_STICKERS in enabledServerIds) {
-            sb.appendLine("- 表情应用：search_stickers 按关键词搜索内置表情和你自己收藏的表情（返回 ref、名字、描述）；describe_image 把聊天里的图片/表情（用引用如 img1）收进你的表情库并写描述。")
+            sb.appendLine("- 表情应用：search_stickers 按关键词搜索内置表情和你自己收藏的表情（返回 ref、名字、描述）；describe_image 把聊天里的图片/表情（用引用如 img1）收进你的表情库并写描述；view_chat_image 可以把聊天上下文里任意一张图片、表情或视频首帧（用引用如 img1、vid1）调出来直接看画面——当轮对方刚发来的图片会自动附给你，想翻看更早的图或确认内容时用它。")
             sb.appendLine("想发表情时：先调用 search_stickers 找到合适的表情，再在回复文字里单独写一个标记 [表情:<ref>]（例如 [表情:builtin:night]、[表情:custom:12] 或 [表情:晚安]）；每轮最多发 1 个表情，不要刷屏，不要解释或复述标记，不要编造不存在的 ref。")
             sb.appendLine("内置表情有：${BuiltinStickers.joinToString("、") { it.name }}；不确定用哪个时先搜索。")
         }
         if (McpRegistry.SERVER_FILES in enabledServerIds) {
-            sb.appendLine("- 文件柜应用：list_files / create_file / write_file（append 可追加）/ read_file / rename_file / delete_file / copy_chat_file（把聊天里引用如 img1、file1 的文件复制进你的文件柜）。文件名只能是单个名字，不能带路径分隔符。")
+            sb.appendLine("- 文件柜应用：list_files / create_file / write_file（append 可追加）/ read_file（读文本文件，图片文件会直接给你看画面）/ rename_file / delete_file / copy_chat_file（把聊天里引用如 img1、vid1、file1 的文件复制进你的文件柜）。文件名只能是单个名字，不能带路径分隔符。")
         }
         return sb.toString().trim()
     }

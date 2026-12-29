@@ -71,11 +71,15 @@ import com.nocturne.snow.data.SharedMomentComment
 import com.nocturne.snow.data.SharedMomentLike
 import com.nocturne.snow.data.SharedMomentView
 import com.nocturne.snow.data.Vault
+import com.nocturne.snow.data.canDeleteSharedMoment
 import com.nocturne.snow.media.ImageStore
+import com.nocturne.snow.media.VideoStore
 import com.nocturne.snow.theme.LocalQ
 import com.nocturne.snow.theme.QIcons
 import com.nocturne.snow.theme.QType
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 /* ----------------------------------------------------------------------------
@@ -115,6 +119,7 @@ fun MomentsTab(
     var submittingComment by remember { mutableStateOf(false) }
     var likeBusy by remember { mutableStateOf(false) }
     var viewerFile by remember { mutableStateOf<File?>(null) }
+    var viewerVideo by remember { mutableStateOf<File?>(null) }
     val listState = rememberLazyListState()
     var pendingScrollTop by remember { mutableStateOf(false) }
     val feedSize = feed.size
@@ -202,6 +207,7 @@ fun MomentsTab(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     items(feed, key = { it.moment.id }) { mv ->
+                        val canDelete = canDeleteSharedMoment(mv.moment, member.id)
                         MomentCard(
                             mv = mv,
                             me = member,
@@ -209,6 +215,7 @@ fun MomentsTab(
                             contactMap = contactMap,
                             vault = vault,
                             now = now,
+                            canDelete = canDelete,
                             commenting = commentingId == mv.moment.id,
                             commentText = commentText,
                             commentAuthor = commentAuthor,
@@ -235,8 +242,9 @@ fun MomentsTab(
                                 }
                             },
                             onOpenLikePicker = { likePickerFor = mv.moment.id },
-                            onOpenActions = { actionsFor = mv },
+                            onOpenActions = { if (canDelete) actionsFor = mv },
                             onOpenImage = { viewerFile = it },
+                            onOpenVideo = { viewerVideo = it },
                             onLongPressComment = { confirmDeleteComment = it },
                         )
                     }
@@ -266,8 +274,8 @@ fun MomentsTab(
             )
         }
 
-        // 动态操作菜单
-        actionsFor?.let { target ->
+        // 动态操作菜单：只有发布者本人能删自己的动态
+        actionsFor?.takeIf { canDeleteSharedMoment(it.moment, member.id) }?.let { target ->
             QSheet(
                 onDismiss = { actionsFor = null },
                 title = "这条动态",
@@ -397,12 +405,12 @@ fun MomentsTab(
         val id = target.moment.id
         ConfirmDialog(
             title = "删除这条动态？",
-            body = "这条动态的文字、图片、点赞与评论都会一并删除，无法恢复。",
+            body = "这条动态的文字、图片、视频、点赞与评论都会一并删除，无法恢复。",
             confirmText = "删除",
             onConfirm = {
                 scope.launch {
-                    runCatching { vault.deleteSharedMoment(id) }
-                    toast("动态已删除")
+                    val ok = runCatching { vault.deleteSharedMoment(id) }.getOrDefault(false)
+                    toast(if (ok) "动态已删除" else "只有发布者本人才能删除这条动态")
                 }
             },
             onDismiss = { confirmDelete = null },
@@ -426,6 +434,10 @@ fun MomentsTab(
     viewerFile?.let { file ->
         ImageViewer(file) { viewerFile = null }
     }
+
+    viewerVideo?.let { file ->
+        VideoPlayerDialog(file) { viewerVideo = null }
+    }
 }
 
 /* ----------------------------------------------------------------------------
@@ -440,6 +452,7 @@ private fun MomentCard(
     contactMap: Map<Long, Contact>,
     vault: Vault,
     now: Long,
+    canDelete: Boolean,
     commenting: Boolean,
     commentText: String,
     commentAuthor: Long?,
@@ -452,6 +465,7 @@ private fun MomentCard(
     onOpenLikePicker: () -> Unit,
     onOpenActions: () -> Unit,
     onOpenImage: (File) -> Unit,
+    onOpenVideo: (File) -> Unit,
     onLongPressComment: (SharedMomentComment) -> Unit,
 ) {
     val q = LocalQ.current
@@ -472,14 +486,16 @@ private fun MomentCard(
                     modifier = Modifier.padding(top = 1.dp),
                 )
             }
-            QIconButton(
-                QIcons.more,
-                onOpenActions,
-                contentDescription = "更多操作",
-                size = 32.dp,
-                iconSize = 18.dp,
-                tint = q.inkFaint,
-            )
+            if (canDelete) {
+                QIconButton(
+                    QIcons.more,
+                    onOpenActions,
+                    contentDescription = "更多操作",
+                    size = 32.dp,
+                    iconSize = 18.dp,
+                    tint = q.inkFaint,
+                )
+            }
         }
 
         if (mv.moment.text.isNotEmpty()) {
@@ -488,6 +504,16 @@ private fun MomentCard(
                 style = QType.body,
                 color = q.ink,
                 modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+            )
+        }
+
+        mv.videoName?.let { videoName ->
+            MomentVideo(
+                vault = vault,
+                name = videoName,
+                durationMs = mv.moment.videoDurationMs,
+                onOpen = onOpenVideo,
+                modifier = Modifier.padding(top = 10.dp),
             )
         }
 
@@ -674,6 +700,61 @@ private fun CommentRow(
     )
 }
 
+/** 动态视频：首帧缩略图 + 居中播放按钮 + 右下角时长，点开进入应用内全屏播放器。 */
+@Composable
+private fun MomentVideo(
+    vault: Vault,
+    name: String,
+    durationMs: Int,
+    onOpen: (File) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val q = LocalQ.current
+    val file = remember(name) { vault.sharedMomentFile(name)?.takeIf { it.isFile } }
+    if (file == null) return
+    val thumb by rememberVideoThumbnail(file)
+    Box(
+        modifier
+            .fillMaxWidth()
+            .aspectRatio(16f / 9f)
+            .clip(RoundedCornerShape(12.dp))
+            .background(q.surfaceLow)
+            .clickable { onOpen(file) },
+        contentAlignment = Alignment.Center,
+    ) {
+        thumb?.let {
+            Image(
+                bitmap = it.asImageBitmap(),
+                contentDescription = "动态视频",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        Box(
+            Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .background(Color.Black.copy(alpha = 0.45f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(QIcons.play, contentDescription = "播放视频", tint = Color.White, modifier = Modifier.size(24.dp))
+        }
+        if (durationMs > 0) {
+            Text(
+                formatVideoClock(durationMs),
+                style = QType.monoSmall,
+                color = Color.White,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(6.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .padding(horizontal = 5.dp, vertical = 2.dp),
+            )
+        }
+    }
+}
+
 /** 动态图片：1 张用 4:3 大图，2～9 张三列网格；文件在共享目录 filesDir/moments/ 下。 */
 @Composable
 private fun MomentImages(
@@ -763,12 +844,18 @@ private fun MomentComposer(
     val selectedTagIds = remember { mutableStateListOf<Long>() }
     val selectedMemberIds = remember { mutableStateListOf<Long>() }
     val images = remember { mutableStateListOf<File>() }
+    var video by remember { mutableStateOf<File?>(null) }
+    var videoDuration by remember { mutableIntStateOf(0) }
     var importing by remember { mutableStateOf(false) }
+    var videoImporting by remember { mutableStateOf(false) }
     var publishing by remember { mutableStateOf(false) }
 
-    // 面板关闭时清掉还没发布的缓存图片
+    // 面板关闭时清掉还没发布的缓存图片和视频
     DisposableEffect(Unit) {
-        onDispose { images.forEach { runCatching { it.delete() } } }
+        onDispose {
+            images.forEach { runCatching { it.delete() } }
+            video?.let { runCatching { it.delete() } }
+        }
     }
 
     // 选中的联系人若在面板打开期间被删掉，退回「我」
@@ -803,6 +890,25 @@ private fun MomentComposer(
         }
     }
 
+    val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                videoImporting = true
+                val file = runCatching { VideoStore.import(context, uri) }.getOrNull()
+                if (file != null) {
+                    val duration = withContext(Dispatchers.IO) { VideoStore.durationMs(file) }
+                    val old = video
+                    video = file
+                    videoDuration = duration
+                    old?.let { runCatching { it.delete() } }
+                } else {
+                    toast("这个视频没能读取")
+                }
+                videoImporting = false
+            }
+        }
+    }
+
     val visibility = when (visibilityIndex) {
         1 -> SharedMoment.VISIBILITY_SELECTED
         2 -> SharedMoment.VISIBILITY_PRIVATE
@@ -811,12 +917,12 @@ private fun MomentComposer(
 
     fun submit() {
         if (publishing) return
-        if (importing) {
-            toast("图片还在处理，请稍等")
+        if (importing || videoImporting) {
+            toast("图片或视频还在处理，请稍等")
             return
         }
-        if (text.trim().isEmpty() && images.isEmpty()) {
-            toast("写点文字或选一张图片再发布")
+        if (text.trim().isEmpty() && images.isEmpty() && video == null) {
+            toast("写点文字或选一张图片、视频再发布")
             return
         }
         if (visibility == SharedMoment.VISIBILITY_SELECTED && selectedTagIds.isEmpty() && selectedMemberIds.isEmpty()) {
@@ -825,6 +931,7 @@ private fun MomentComposer(
         }
         publishing = true
         val files = images.toList()
+        val videoToSend = video
         scope.launch {
             val id = runCatching {
                 vault.publishSharedMoment(
@@ -834,12 +941,17 @@ private fun MomentComposer(
                     visibility = visibility,
                     visibleTagIds = selectedTagIds.toList(),
                     visibleMemberIds = selectedMemberIds.toList(),
+                    videoFile = videoToSend,
+                    videoDurationMs = videoDuration,
                 )
             }.getOrNull()
             publishing = false
             if (id != null && id > 0L) {
                 files.forEach { runCatching { it.delete() } }
                 images.clear()
+                videoToSend?.let { runCatching { it.delete() } }
+                video = null
+                videoDuration = 0
                 toast("已发布")
                 onPublished()
                 onClose()
@@ -865,7 +977,7 @@ private fun MomentComposer(
     QSheet(
         onDismiss = onClose,
         title = "发布动态",
-        subtitle = "文字和图片不能同时为空，最多 ${SharedMoment.MAX_MEDIA} 张图片。",
+        subtitle = "文字、图片和视频不能同时为空；最多 ${SharedMoment.MAX_MEDIA} 张图片和 1 段视频，可以一起发。",
     ) {
         Text("以谁的身份发布", style = QType.label, color = q.inkSoft)
         Row(
@@ -976,6 +1088,75 @@ private fun MomentComposer(
             maxLines = 8,
         )
 
+        // 已选视频预览（最多 1 段，可移除）
+        val currentVideo = video
+        if (currentVideo != null) {
+            val shape = RoundedCornerShape(12.dp)
+            val thumb by rememberVideoThumbnail(currentVideo)
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp)
+                    .aspectRatio(16f / 9f)
+                    .clip(shape)
+                    .background(q.surfaceLow),
+            ) {
+                thumb?.let {
+                    Image(
+                        bitmap = it.asImageBitmap(),
+                        contentDescription = "已选视频",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                Box(
+                    Modifier
+                        .align(Alignment.Center)
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.45f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(QIcons.play, contentDescription = null, tint = Color.White, modifier = Modifier.size(24.dp))
+                }
+                if (videoDuration > 0) {
+                    Text(
+                        formatVideoClock(videoDuration),
+                        style = QType.monoSmall,
+                        color = Color.White,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(6.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color.Black.copy(alpha = 0.55f))
+                            .padding(horizontal = 5.dp, vertical = 2.dp),
+                    )
+                }
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .background(q.ink.copy(alpha = 0.72f))
+                        .clickable {
+                            val old = video
+                            video = null
+                            videoDuration = 0
+                            old?.let { runCatching { it.delete() } }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        QIcons.close,
+                        contentDescription = "移除视频",
+                        tint = q.bg,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
+        }
+
         // 已选图片预览（最多 9 张，可移除）
         val totalCells = images.size + if (images.size < SharedMoment.MAX_MEDIA) 1 else 0
         val rows = (totalCells + 2) / 3
@@ -1058,6 +1239,37 @@ private fun MomentComposer(
                         }
                     }
                 }
+            }
+        }
+
+        // 添加视频（与图片可以同时发，最多 1 段）
+        if (currentVideo == null) {
+            val shape = RoundedCornerShape(12.dp)
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp)
+                    .clip(shape)
+                    .background(q.surfaceLow)
+                    .border(1.dp, q.line, shape)
+                    .clickable(enabled = !videoImporting) {
+                        videoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                    }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    if (videoImporting) QIcons.clock else QIcons.play,
+                    contentDescription = "添加视频",
+                    tint = q.inkSoft,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    if (videoImporting) "视频处理中…" else "添加视频（最多 1 段，可与图片一起发）",
+                    style = QType.label,
+                    color = q.inkSoft,
+                )
             }
         }
 

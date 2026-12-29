@@ -76,7 +76,6 @@ fun ConversationsTab(
     onOpenArchive: () -> Unit,
     onOpenSearch: () -> Unit,
     onGoContacts: () -> Unit,
-    onNewMember: () -> Unit,
     onNewGroup: () -> Unit,
 ) {
     val q = LocalQ.current
@@ -127,8 +126,6 @@ fun ConversationsTab(
             QIconButton(QIcons.archive, onOpenArchive, contentDescription = "封存档案", filled = true, size = 40.dp, iconSize = 18.dp)
             Spacer(Modifier.width(4.dp))
             QIconButton(QIcons.group, onNewGroup, contentDescription = "新建群聊", filled = true, size = 40.dp, iconSize = 18.dp)
-            Spacer(Modifier.width(4.dp))
-            QButton("新成员", onNewMember, variant = BtnVariant.Tonal, size = BtnSize.Sm, icon = QIcons.plus)
         }
         Text(
             systemName,
@@ -460,7 +457,7 @@ fun ContactsTab(
         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 24.dp)) {
             item {
                 InfoBanner(
-                    "成员之间自动互为好友。新成员住进来时，所有人的通讯录里都会多出 TA。",
+                    "成员之间自动互为好友。管理员在「我」里请新成员住进来后，所有人的通讯录里都会多出 TA；右上角的「+」只用来添加自定义联系人。",
                     Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
                 )
             }
@@ -470,7 +467,7 @@ fun ContactsTab(
                         modifier = Modifier.fillMaxWidth(),
                         icon = QIcons.moon,
                         title = "这里还只有你一个人",
-                        desc = "在「我」里新建一位成员，TA 会自动出现在所有人的通讯录里。",
+                        desc = "请管理员在「我」里请一位成员住进来，TA 会自动出现在所有人的通讯录里。",
                         action = null,
                         onAction = {},
                     )
@@ -791,24 +788,26 @@ fun SelfTab(
                 }
                 if (index != members.lastIndex) DividerLine()
             }
-            Spacer(Modifier.height(8.dp))
-            QButton(
-                "请新成员住进来",
-                onNewMember,
-                variant = BtnVariant.Tonal,
-                size = BtnSize.Sm,
-                icon = QIcons.plus,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(Modifier.height(8.dp))
-            QButton(
-                "请 AI 成员住进来",
-                onNewAiMember,
-                variant = BtnVariant.Tonal,
-                size = BtnSize.Sm,
-                icon = QIcons.sparkle,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            if (member.isAdmin) {
+                Spacer(Modifier.height(8.dp))
+                QButton(
+                    "请新成员住进来",
+                    onNewMember,
+                    variant = BtnVariant.Tonal,
+                    size = BtnSize.Sm,
+                    icon = QIcons.plus,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                QButton(
+                    "请 AI 成员住进来",
+                    onNewAiMember,
+                    variant = BtnVariant.Tonal,
+                    size = BtnSize.Sm,
+                    icon = QIcons.sparkle,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
         Spacer(Modifier.height(24.dp))
     }

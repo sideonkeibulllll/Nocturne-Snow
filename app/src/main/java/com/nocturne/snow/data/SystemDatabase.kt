@@ -124,7 +124,7 @@ interface KeptMessageDao {
         AiRelationState::class, AiScheduledMessage::class, AiGroupState::class,
         AiMcpSetting::class, AiMcpLog::class,
     ],
-    version = 8,
+    version = 9,
     exportSchema = false,
 )
 abstract class SystemDatabase : RoomDatabase() {
@@ -386,6 +386,17 @@ abstract class SystemDatabase : RoomDatabase() {
                         "FOREIGN KEY(`aiMemberId`) REFERENCES `members`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
                 )
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_mcp_logs_aiMemberId` ON `ai_mcp_logs` (`aiMemberId`)")
+            }
+        }
+
+        /**
+         * 版本 8 → 9：朋友圈支持视频。shared_moments 增加视频文件名与时长两列，
+         * 只加列不动旧动态数据。
+         */
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `shared_moments` ADD COLUMN `video` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `shared_moments` ADD COLUMN `videoDurationMs` INTEGER NOT NULL DEFAULT 0")
             }
         }
     }

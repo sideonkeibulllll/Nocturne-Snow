@@ -182,9 +182,11 @@ fun ChatScreen(
     var speakAsOther by rememberSaveable { mutableStateOf(false) }
     var voiceMode by rememberSaveable { mutableStateOf(false) }
     var stickerOpen by remember { mutableStateOf(false) }
+    var attachOpen by remember { mutableStateOf(false) }
     var holding by remember { mutableStateOf(false) }
     var cancelArmed by remember { mutableStateOf(false) }
     var viewer by remember { mutableStateOf<File?>(null) }
+    var videoPlayer by remember { mutableStateOf<File?>(null) }
     var menu by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf<String?>(null) }
     var deleteSticker by remember { mutableStateOf<Sticker?>(null) }
@@ -259,15 +261,25 @@ fun ChatScreen(
         }
     }
 
+    // 相册选照片或视频：按 Uri 的 MIME 分流到图片/视频发送
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) {
             scope.launch {
-                val ok = vault.sendImage(conversationId, speakerState.value, uri)
+                val isVideo = runCatching {
+                    context.contentResolver.getType(uri)?.startsWith("video/") == true
+                }.getOrDefault(false)
+                val ok = if (isVideo) {
+                    vault.sendVideo(conversationId, speakerState.value, uri)
+                } else {
+                    vault.sendImage(conversationId, speakerState.value, uri)
+                }
                 if (!ok) {
                     val gone = runCatching { vault.isContactDeparted(conversationId) }.getOrDefault(false)
                     toast(
                         if (gone) {
                             "TA 已经离开，消息发不出去"
+                        } else if (isVideo) {
+                            "这个视频没有发出去，点气泡上的「重发」再试一次"
                         } else {
                             "这张图片没有发出去，点气泡上的「重发」再试一次"
                         },
@@ -599,10 +611,10 @@ fun ChatScreen(
                                 canRetry = !readOnly,
                                 onRetry = {
                                     scope.launch {
-                                        val ok = if (message.kind == Message.KIND_FILE) {
-                                            vault.retryFile(message.id)
-                                        } else {
-                                            vault.retryImage(message.id)
+                                        val ok = when (message.kind) {
+                                            Message.KIND_FILE -> vault.retryFile(message.id)
+                                            Message.KIND_VIDEO -> vault.retryVideo(message.id)
+                                            else -> vault.retryImage(message.id)
                                         }
                                         if (!ok) {
                                             val gone = runCatching { vault.isContactDeparted(conversationId) }.getOrDefault(false)
@@ -611,6 +623,7 @@ fun ChatScreen(
                                     }
                                 },
                                 onOpenImage = { viewer = it },
+                                onOpenVideo = { videoPlayer = it },
                                 onPlayError = { toast("这条语音放不出来") },
                                 onMention = if (readOnly) {
                                     null
@@ -674,11 +687,11 @@ fun ChatScreen(
                         }
                     }
                 }
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     // 说话的人：我 ↔ TA
                     Box(
                         Modifier
-                            .size(44.dp)
+                            .size(36.dp)
                             .clip(CircleShape)
                             .clickable {
                                 speakAsOther = !speakAsOther
@@ -686,22 +699,32 @@ fun ChatScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         if (speakAsOther) {
-                            Avatar(row?.cName ?: "TA", row?.cTint ?: "songyan", 40.dp, avatar = row?.cAvatar)
+                            Avatar(row?.cName ?: "TA", row?.cTint ?: "songyan", 32.dp, avatar = row?.cAvatar)
                             Box(
                                 Modifier
                                     .align(Alignment.BottomEnd)
-                                    .size(16.dp)
+                                    .size(14.dp)
                                     .clip(CircleShape)
                                     .background(q.ink)
                                     .border(1.5.dp, q.bg, CircleShape),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Box(Modifier.size(6.dp).clip(CircleShape).background(q.primary))
+                                Box(Modifier.size(5.dp).clip(CircleShape).background(q.primary))
                             }
                         } else {
-                            Avatar(me.name, me.tint, 40.dp, avatar = me.avatar)
+                            Avatar(me.name, me.tint, 32.dp, avatar = me.avatar)
                         }
                     }
+
+                    // 附件入口：照片、视频、文件（放在输入框外，框内只留文字）
+                    QIconButton(
+                        QIcons.plus,
+                        { attachOpen = true },
+                        contentDescription = "添加照片、视频或文件",
+                        size = 36.dp,
+                        iconSize = 18.dp,
+                        tint = q.inkSoft,
+                    )
 
                     if (voiceMode) {
                         Box(
@@ -786,46 +809,8 @@ fun ChatScreen(
                                     if (it.isFocused && stickerOpen) stickerOpen = false
                                 },
                             placeholder = if (speakAsOther) "以 ${row?.cName ?: "TA"} 的身份说话…" else "说点什么…",
-                            leading = {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                ) {
-                                    QIconButton(
-                                        QIcons.camera,
-                                        { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                                        contentDescription = "发送图片",
-                                        size = 32.dp,
-                                        iconSize = 18.dp,
-                                        tint = q.inkSoft,
-                                    )
-                                    QIconButton(
-                                        QIcons.file,
-                                        { filePicker.launch(arrayOf("*/*")) },
-                                        contentDescription = "发送文件",
-                                        size = 32.dp,
-                                        iconSize = 18.dp,
-                                        tint = q.inkSoft,
-                                    )
-                                }
-                            },
-                            trailing = if (text.isNotEmpty()) {
-                                {
-                                    QIconButton(
-                                        QIcons.close,
-                                        {
-                                            input = TextFieldValue("")
-                                            lastCursor = 0
-                                        },
-                                        contentDescription = "清空输入",
-                                        size = 32.dp,
-                                        iconSize = 16.dp,
-                                        tint = q.inkFaint,
-                                    )
-                                }
-                            } else {
-                                null
-                            },
+                            singleLine = false,
+                            maxLines = 5,
                             visualTransformation = mentionTransformation,
                         )
                     }
@@ -850,8 +835,8 @@ fun ChatScreen(
                         },
                         contentDescription = if (stickerOpen) "切换到键盘" else "表情面板",
                         tint = if (stickerOpen) q.primary else q.inkSoft,
-                        size = 40.dp,
-                        iconSize = 20.dp,
+                        size = 36.dp,
+                        iconSize = 19.dp,
                     )
 
                     QIconButton(
@@ -873,6 +858,8 @@ fun ChatScreen(
                         },
                         contentDescription = if (voiceMode) "切换到键盘" else "切换到语音",
                         tint = q.inkSoft,
+                        size = 36.dp,
+                        iconSize = 19.dp,
                     )
 
                     AnimatedVisibility(
@@ -882,13 +869,13 @@ fun ChatScreen(
                     ) {
                         Box(
                             Modifier
-                                .size(44.dp)
+                                .size(40.dp)
                                 .clip(CircleShape)
                                 .background(q.primary)
                                 .clickable { sendText() },
                             contentAlignment = Alignment.Center,
                         ) {
-                            Icon(QIcons.send, contentDescription = "发送", tint = q.onPrimary, modifier = Modifier.size(20.dp))
+                            Icon(QIcons.send, contentDescription = "发送", tint = q.onPrimary, modifier = Modifier.size(18.dp))
                         }
                     }
                 }
@@ -908,8 +895,26 @@ fun ChatScreen(
             }
         }
 
+        if (attachOpen) {
+            AttachSheet(
+                onDismiss = { attachOpen = false },
+                onPickMedia = {
+                    attachOpen = false
+                    picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                },
+                onPickFile = {
+                    attachOpen = false
+                    filePicker.launch(arrayOf("*/*"))
+                },
+            )
+        }
+
         viewer?.let { file ->
             ImageViewer(file) { viewer = null }
+        }
+
+        videoPlayer?.let { file ->
+            VideoPlayerDialog(file) { videoPlayer = null }
         }
 
         // 事项投票面板（只读档案页不提供）
@@ -931,7 +936,7 @@ fun ChatScreen(
     when (confirm) {
         "clear" -> ConfirmDialog(
             title = "清空聊天记录？",
-            body = "这一侧的图片与录音会一起删除，对方那边的记录不受影响。",
+            body = "这一侧的图片、视频与录音会一起删除，对方那边的记录不受影响。",
             confirmText = "清空",
             onConfirm = {
                 vault.launch {
@@ -945,7 +950,7 @@ fun ChatScreen(
         )
         "delete" -> ConfirmDialog(
             title = "删除这段对话？",
-            body = "对话会从会话列表里消失，图片与录音一并删除，无法恢复。",
+            body = "对话会从会话列表里消失，图片、视频与录音一并删除，无法恢复。",
             confirmText = "删除",
             onConfirm = {
                 vault.launch {
@@ -974,7 +979,7 @@ fun ChatScreen(
         )
         "archiveDelete" -> ConfirmDialog(
             title = "彻底删除这段对话？",
-            body = "这段对话、其中的图片与录音都会一并删除，归档记录也不会留下，无法恢复。",
+            body = "这段对话、其中的图片、视频与录音都会一并删除，归档记录也不会留下，无法恢复。",
             confirmText = "彻底删除",
             onConfirm = {
                 scope.launch {
@@ -1079,6 +1084,7 @@ private fun MessageBubble(
     onRetry: () -> Unit,
     onOpenImage: (File) -> Unit,
     onPlayError: () -> Unit,
+    onOpenVideo: (File) -> Unit = {},
     onMention: (() -> Unit)? = null,
 ) {
     val q = LocalQ.current
@@ -1164,6 +1170,16 @@ private fun MessageBubble(
             ) {
                 when (message.kind) {
                     Message.KIND_IMAGE -> ImageBody(message, store, fromMe, canRetry, onRetry, onOpenImage)
+                    Message.KIND_VIDEO -> VideoBubble(
+                        media = message.media,
+                        durationMs = message.durationMs,
+                        status = message.status,
+                        fromMe = fromMe,
+                        store = store,
+                        canRetry = canRetry,
+                        onRetry = onRetry,
+                        onOpen = onOpenVideo,
+                    )
                     Message.KIND_VOICE -> VoiceBody(message, store, player, onPlayError)
                     Message.KIND_FILE -> FileBubble(
                         fileName = message.text,

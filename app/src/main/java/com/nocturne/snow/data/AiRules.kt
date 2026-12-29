@@ -296,6 +296,7 @@ object AiRules {
     /** 人类发来的非文字消息在提示词里的文字说明。 */
     fun incomingPlaceholder(kind: String): String? = when (kind) {
         Message.KIND_IMAGE -> "[对方发来一张图片]"
+        Message.KIND_VIDEO -> "[对方发来一段视频]"
         Message.KIND_VOICE -> "[对方发来一条语音]"
         Message.KIND_STICKER -> "[对方发来一个表情]"
         else -> null
@@ -304,6 +305,7 @@ object AiRules {
     /** AI 自己（手动替 TA 说的）非文字消息在上下文里的说明。 */
     fun outgoingPlaceholder(kind: String): String? = when (kind) {
         Message.KIND_IMAGE -> "[你发了一张图片]"
+        Message.KIND_VIDEO -> "[你发了一段视频]"
         Message.KIND_VOICE -> "[你发了一条语音]"
         Message.KIND_STICKER -> "[你发了一个表情]"
         else -> null

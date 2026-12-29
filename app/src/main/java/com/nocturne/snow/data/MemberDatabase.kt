@@ -99,6 +99,7 @@ data class Message(
     companion object {
         const val KIND_TEXT = "TEXT"
         const val KIND_IMAGE = "IMAGE"
+        const val KIND_VIDEO = "VIDEO"
         const val KIND_VOICE = "VOICE"
         const val KIND_STICKER = "STICKER"
         const val KIND_FILE = "FILE"
@@ -1443,6 +1444,12 @@ abstract class MemberDatabase : RoomDatabase() {
 sealed class Content {
     data class Text(val text: String) : Content()
     data class Image(val file: java.io.File) : Content()
+
+    /**
+     * 视频：原样复制进成员媒体目录（不转码），落库时 `media = <uuid>.<ext>`、`durationMs = 时长`。
+     * 气泡显示首帧缩略图，AI 只收到首帧。
+     */
+    data class Video(val file: java.io.File, val durationMs: Int, val ext: String = "mp4") : Content()
     data class Voice(val file: java.io.File, val durationMs: Int) : Content()
 
     /**
@@ -1461,6 +1468,7 @@ sealed class Content {
     fun preview(): String = when (this) {
         is Text -> text
         is Image -> "[图片]"
+        is Video -> "[视频] ${(durationMs + 999) / 1000}″"
         is Voice -> "[语音] ${(durationMs + 999) / 1000}″"
         is File -> "[文件] $name"
         is Sticker -> "[表情]"

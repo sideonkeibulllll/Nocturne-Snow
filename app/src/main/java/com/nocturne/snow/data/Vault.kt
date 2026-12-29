@@ -6,6 +6,7 @@ import android.util.Log
 import androidx.room.Room
 import androidx.room.withTransaction
 import com.nocturne.snow.media.ImageStore
+import com.nocturne.snow.media.VideoStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -53,6 +54,7 @@ class Vault(context: Context) {
             SystemDatabase.MIGRATION_5_6,
             SystemDatabase.MIGRATION_6_7,
             SystemDatabase.MIGRATION_7_8,
+            SystemDatabase.MIGRATION_8_9,
         )
         .build()
     internal val memberDao = systemDb.memberDao()
@@ -391,6 +393,7 @@ class Vault(context: Context) {
 
     /**
      * 以当前醒着的成员身份发布一条共享动态：作者可选「我」或当前世界通讯录里的任一联系人。
+     * 可以只发文字、最多 9 张图片和 / 或 1 段视频；三者不能同时为空。
      * SELECTED 时 visibleTagIds 与 visibleMemberIds 至少选一个，否则视为无效。
      * @return 新动态 id；校验失败或写入失败返回 null。
      */
@@ -401,12 +404,14 @@ class Vault(context: Context) {
         visibility: String,
         visibleTagIds: List<Long>,
         visibleMemberIds: List<Long>,
+        videoFile: File? = null,
+        videoDurationMs: Int = 0,
     ): Long? = withContext(Dispatchers.IO) {
         val store = _store.value ?: return@withContext null
         val owner = _active.value ?: memberDao.byId(store.memberId) ?: return@withContext null
         val cleanText = text.trim()
         val files = imageFiles.take(SharedMoment.MAX_MEDIA)
-        if (cleanText.isEmpty() && files.isEmpty()) return@withContext null
+        if (cleanText.isEmpty() && files.isEmpty() && videoFile == null) return@withContext null
         val author = resolveMomentActor(store, owner, authorContactId) ?: return@withContext null
         val vis = when (visibility) {
             SharedMoment.VISIBILITY_SELECTED, SharedMoment.VISIBILITY_PRIVATE -> visibility
@@ -425,7 +430,7 @@ class Vault(context: Context) {
             memberIds = emptyList()
         }
         val dir = momentsDir()
-        if (files.isNotEmpty() && !dir.exists() && !dir.mkdirs()) return@withContext null
+        if ((files.isNotEmpty() || videoFile != null) && !dir.exists() && !dir.mkdirs()) return@withContext null
         val copied = mutableListOf<String>()
         try {
             val names = files.map { source ->
@@ -433,6 +438,15 @@ class Vault(context: Context) {
                 source.copyTo(File(dir, name), overwrite = true)
                 copied += name
                 name
+            }
+            var videoName = ""
+            if (videoFile != null) {
+                val ext = videoFile.extension.lowercase()
+                    .takeIf { it.isNotBlank() && it.all { c -> c in 'a'..'z' || c in '0'..'9' } }
+                    ?: "mp4"
+                videoName = "${UUID.randomUUID()}.$ext"
+                copied += videoName
+                videoFile.copyTo(File(dir, videoName), overwrite = true)
             }
             val id = sharedDao.insertMoment(
                 SharedMoment(
@@ -443,6 +457,8 @@ class Vault(context: Context) {
                     ownerMemberId = owner.id,
                     text = cleanText,
                     media = names.joinToString("\n"),
+                    video = videoName,
+                    videoDurationMs = if (videoName.isEmpty()) 0 else videoDurationMs.coerceAtLeast(0),
                     visibility = vis,
                     visibleTagIds = tagIds.joinToString(","),
                     visibleMemberIds = memberIds.joinToString(","),
@@ -461,11 +477,18 @@ class Vault(context: Context) {
         }
     }
 
-    /** 删除一条共享动态：点赞与评论靠外键级联删除，共享图片文件也一并删掉。 */
+    /**
+     * 删除一条共享动态：只有发布者本人能删（以成员身份发的是该成员账号，以普通联系人发的是世界主人）；
+     * 点赞与评论靠外键级联删除，共享图片与视频文件也一并删掉。
+     */
     suspend fun deleteSharedMoment(momentId: Long): Boolean = withContext(Dispatchers.IO) {
+        val caller = _active.value ?: return@withContext false
         val moment = sharedDao.momentById(momentId) ?: return@withContext false
+        if (!canDeleteSharedMoment(moment, caller.id)) return@withContext false
         sharedDao.deleteMoment(momentId)
-        deleteSharedMomentFiles(splitSharedMomentMedia(moment.media))
+        val files = splitSharedMomentMedia(moment.media) +
+            listOfNotNull(moment.video.takeIf { it.isNotBlank() })
+        deleteSharedMomentFiles(files)
         true
     }
 
@@ -1090,6 +1113,52 @@ class Vault(context: Context) {
     }
 
     /**
+     * 发送视频：先登记一条「发送中」占位（text 暂存 Uri），再把视频原样复制进成员媒体目录、
+     * 读出时长并补全镜像；失败留下可重发的失败消息。对方已被请离时只留下失败消息。
+     * @return true 表示视频已成功发出。
+     */
+    suspend fun sendVideo(conversationId: Long, speakAs: Long?, uri: Uri): Boolean =
+        withContext(Dispatchers.IO) {
+            val store = _store.value ?: return@withContext false
+            val now = System.currentTimeMillis()
+            val pending = store.insertPending(conversationId, speakAs, Message.KIND_VIDEO, uri.toString(), now)
+            finishVideo(store, pending)
+        }
+
+    /** 重发一条失败的视频消息。 */
+    suspend fun retryVideo(messageId: Long): Boolean = withContext(Dispatchers.IO) {
+        val store = _store.value ?: return@withContext false
+        finishVideo(store, messageId)
+    }
+
+    private suspend fun finishVideo(store: MemberStore, messageId: Long): Boolean {
+        var temp: File? = null
+        return try {
+            val pending = store.message(messageId) ?: return false
+            if (isDepartedConversation(store, pending.conversationId)) {
+                store.markFailed(messageId)
+                return false
+            }
+            val uri = Uri.parse(pending.text)
+            val file = VideoStore.import(app, uri)
+            temp = file
+            val duration = VideoStore.durationMs(file)
+            val ext = file.extension.ifBlank { "mp4" }
+            store.finalize(messageId, Content.Video(file, duration, ext), System.currentTimeMillis())
+            val sent = store.message(messageId) ?: return false
+            mirror(store, sent)
+            if (sent.senderContactId == null) {
+                memberDao.byId(store.memberId)?.let { owner -> ai.onHumanMessage(owner, store, sent) }
+            }
+            true
+        } catch (e: Exception) {
+            runCatching { temp?.delete() }
+            store.markFailed(messageId)
+            false
+        }
+    }
+
+    /**
      * 发送任意文件：先登记一条「发送中」占位（text 存原始文件名、media 暂存 Uri），
      * 再把系统文件选择器返回的内容流式复制进成员媒体目录、补全并镜像；失败留下可重发的失败消息。
      * 对方成员已被请离时只留下失败消息，不镜像、不成功返回。
@@ -1296,6 +1365,52 @@ class Vault(context: Context) {
             }
             true
         } catch (e: Exception) {
+            store.markGroupFailed(messageId)
+            false
+        }
+    }
+
+    /** 群聊发送视频：占位 → 原样复制落盘并读时长 → finalizeGroup → 跨成员镜像，并触发群 AI 钩子。 */
+    suspend fun sendGroupVideo(groupId: Long, speakAs: Long?, uri: Uri): Boolean =
+        withContext(Dispatchers.IO) {
+            val store = _store.value ?: return@withContext false
+            val pending = store.insertGroupPending(
+                groupId,
+                speakAs,
+                Message.KIND_VIDEO,
+                uri.toString(),
+                System.currentTimeMillis(),
+            )
+            finishGroupVideo(store, pending)
+        }
+
+    /** 重发一条失败的群视频消息。 */
+    suspend fun retryGroupVideo(messageId: Long): Boolean = withContext(Dispatchers.IO) {
+        val store = _store.value ?: return@withContext false
+        finishGroupVideo(store, messageId)
+    }
+
+    private suspend fun finishGroupVideo(store: MemberStore, messageId: Long): Boolean {
+        var temp: File? = null
+        return try {
+            val pending = store.groupMessage(messageId) ?: return false
+            val uri = Uri.parse(pending.text)
+            val file = VideoStore.import(app, uri)
+            temp = file
+            val duration = VideoStore.durationMs(file)
+            val ext = file.extension.ifBlank { "mp4" }
+            store.finalizeGroup(messageId, Content.Video(file, duration, ext), System.currentTimeMillis())
+            val sent = store.groupMessage(messageId) ?: return false
+            runCatching { mirrorGroupMessage(store, pending.groupId, sent) }
+                .onFailure { Log.w(TAG, "mirror group video failed", it) }
+            val owner = _active.value ?: memberDao.byId(store.memberId)
+            if (owner != null) {
+                runCatching { ai.onGroupMessage(owner, store, pending.groupId, sent) }
+                    .onFailure { Log.w(TAG, "ai onGroupMessage video failed", it) }
+            }
+            true
+        } catch (e: Exception) {
+            runCatching { temp?.delete() }
             store.markGroupFailed(messageId)
             false
         }
@@ -1610,6 +1725,7 @@ class Vault(context: Context) {
 
     private fun groupMessagePreview(kind: String, text: String): String = when (kind) {
         Message.KIND_IMAGE -> "[图片]"
+        Message.KIND_VIDEO -> "[视频]"
         Message.KIND_VOICE -> "[语音]"
         Message.KIND_STICKER -> "[表情]"
         Message.KIND_FILE -> "[文件] $text"

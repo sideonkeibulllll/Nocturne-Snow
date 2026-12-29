@@ -529,6 +529,7 @@ fun QField(
                 leading = leading,
                 trailing = trailing,
                 inner = inner,
+                multiline = !singleLine,
             )
         },
     )
@@ -542,6 +543,7 @@ private fun QFieldFrame(
     leading: (@Composable () -> Unit)?,
     trailing: (@Composable () -> Unit)?,
     inner: @Composable () -> Unit,
+    multiline: Boolean = false,
 ) {
     val q = LocalQ.current
     val border by androidx.compose.animation.animateColorAsState(
@@ -555,8 +557,8 @@ private fun QFieldFrame(
             .background(q.surfaceLow)
             .border(if (focused) 1.5.dp else 1.dp, border, RoundedCornerShape(16.dp))
             .heightIn(min = 48.dp)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            .padding(horizontal = 14.dp, vertical = if (multiline) 8.dp else 10.dp),
+        verticalAlignment = if (multiline) Alignment.Bottom else Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         leading?.invoke()

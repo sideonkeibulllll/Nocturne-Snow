@@ -265,7 +265,7 @@ object FilesMcp {
     val server: McpServer = McpServer(
         id = McpRegistry.SERVER_FILES,
         name = "AI 文件柜",
-        description = "每个 AI 一个专属文件夹，可以列目录、新建、读写文本文件、改名、删除，也能把聊天里收到的图片/表情/文件复制进来。",
+        description = "每个 AI 一个专属文件夹，可以列目录、新建、读写文本文件、查看图片、改名、删除，也能把聊天里收到的图片/表情/视频/文件复制进来。",
         tools = listOf(
             McpToolSpec(
                 serverId = McpRegistry.SERVER_FILES,
@@ -362,8 +362,9 @@ object FilesMcp {
             McpToolSpec(
                 serverId = McpRegistry.SERVER_FILES,
                 name = "read_file",
-                displayName = "读取文本文件",
-                description = "读取文件柜里一个文本文件的内容（UTF-8，最多返回约 ${AiFileWorkspace.READ_LIMIT} 字，超出会截断并标记 truncated）；二进制文件会返回错误。",
+                displayName = "读取文件",
+                description = "读取文件柜里一个文本文件的内容（UTF-8，最多返回约 ${AiFileWorkspace.READ_LIMIT} 字，超出会截断并标记 truncated）；" +
+                    "如果 name 是图片文件（jpg/jpeg/png/webp/gif/bmp 等），会把图片直接附给你看画面；其他二进制文件返回错误。",
                 paramsHint = "name",
                 parameters = schema(
                     listOf("name"),
@@ -372,13 +373,28 @@ object FilesMcp {
                 execute = { ctx, args ->
                     val name = args.str("name")?.trim().orEmpty()
                     runTool {
-                        val read = AiFileWorkspace.read(ctx.workspaceRoot, name)
-                        McpResult.ok(
-                            "name" to read.name,
-                            "content" to read.content,
-                            "truncated" to read.truncated,
-                            "totalChars" to read.totalChars,
-                        )
+                        val target = AiFileWorkspace.resolve(ctx.workspaceRoot, name)
+                        if (!target.isFile) throw WorkspaceException("找不到文件「$name」")
+                        if (AiVision.isImageFile(target)) {
+                            val data = AiVision.encodeFile(target)
+                                ?: return@runTool McpResult.error("图片「$name」读取失败")
+                            ctx.images += data
+                            McpResult.ok(
+                                "name" to target.name,
+                                "kind" to "image",
+                                "size" to target.length(),
+                                "attached" to true,
+                                "note" to "图片已经附在接下来的消息里，直接看即可",
+                            )
+                        } else {
+                            val read = AiFileWorkspace.read(ctx.workspaceRoot, name)
+                            McpResult.ok(
+                                "name" to read.name,
+                                "content" to read.content,
+                                "truncated" to read.truncated,
+                                "totalChars" to read.totalChars,
+                            )
+                        }
                     }
                 },
             ),

@@ -88,8 +88,6 @@ fun IdentityPanel(
     onDismiss: () -> Unit,
     onSwitch: (Member) -> Unit,
     onEditMember: (Member) -> Unit,
-    onNewMember: () -> Unit,
-    onNewAiMember: () -> Unit = {},
     onOpenDefaultGroup: () -> Unit = {},
 ) {
     val members by vault.members.collectAsStateWithLifecycle()
@@ -140,22 +138,6 @@ fun IdentityPanel(
                 )
                 if (member != members.last()) DividerLine()
             }
-            Spacer(Modifier.height(16.dp))
-            QButton(
-                "请新成员住进来",
-                onNewMember,
-                variant = BtnVariant.Tonal,
-                icon = QIcons.plus,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(Modifier.height(8.dp))
-            QButton(
-                "请 AI 成员住进来",
-                onNewAiMember,
-                variant = BtnVariant.Tonal,
-                icon = QIcons.sparkle,
-                modifier = Modifier.fillMaxWidth(),
-            )
         }
 
         /* ---------------- 切换身份前的账号密码 ---------------- */

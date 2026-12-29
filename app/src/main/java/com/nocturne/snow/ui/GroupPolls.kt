@@ -335,7 +335,7 @@ fun GroupPollsPanel(
                                 toast("已按全员群决议请「${target.name}」离开")
                                 onDismiss()
                             }
-                            Vault.DeleteMemberResult.NOT_ADMIN -> toast("仅管理员可执行决议")
+                            Vault.DeleteMemberResult.NOT_ADMIN -> Unit
                             Vault.DeleteMemberResult.SELF -> toast("TA 正醒着，不能离开")
                             Vault.DeleteMemberResult.LAST_MEMBER -> toast("最后一位成员不能离开")
                             Vault.DeleteMemberResult.NEEDS_VOTE -> toast("这项决议还不能执行")
@@ -398,21 +398,26 @@ private fun GroupPollCard(
         onReopen = onReopen,
         onDelete = onDelete,
         footer = if (approvedRemoval) {
-            {
-                Spacer(Modifier.height(12.dp))
-                if (target == null) {
-                    Text("这位成员已经离开", style = QType.small, color = q.inkFaint)
-                } else if (me.isAdmin) {
-                    QButton(
-                        "执行决议 · 请 TA 离开",
-                        { onExecute(target) },
-                        variant = BtnVariant.Danger,
-                        size = BtnSize.Sm,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                } else {
-                    Text("仅管理员可执行决议", style = QType.small, color = q.inkFaint)
+            when {
+                target == null -> {
+                    {
+                        Spacer(Modifier.height(12.dp))
+                        Text("这位成员已经离开", style = QType.small, color = q.inkFaint)
+                    }
                 }
+                me.isAdmin -> {
+                    {
+                        Spacer(Modifier.height(12.dp))
+                        QButton(
+                            "执行决议 · 请 TA 离开",
+                            { onExecute(target) },
+                            variant = BtnVariant.Danger,
+                            size = BtnSize.Sm,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                else -> null
             }
         } else {
             null

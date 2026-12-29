@@ -30,6 +30,10 @@ data class SharedMoment(
     val text: String,
     /** 图片文件名（共享目录 filesDir/moments/ 下），换行分隔，最多 9 张。 */
     @ColumnInfo(defaultValue = "''") val media: String = "",
+    /** 视频文件名（共享目录 filesDir/moments/ 下），空字符串表示没有视频。 */
+    @ColumnInfo(defaultValue = "''") val video: String = "",
+    /** 视频时长（毫秒），没有视频时为 0。 */
+    @ColumnInfo(defaultValue = "0") val videoDurationMs: Int = 0,
     /** PUBLIC / SELECTED / PRIVATE。 */
     val visibility: String,
     /** 逗号分隔的标签 id，仅 SELECTED 时有效。 */
@@ -141,6 +145,7 @@ data class SharedMomentView(
     val comments: List<SharedMomentComment> = emptyList(),
 ) {
     val mediaNames: List<String> get() = splitSharedMomentMedia(moment.media)
+    val videoName: String? get() = moment.video.takeIf { it.isNotBlank() }
 }
 
 /** 把 `shared_moments.media` 的换行分隔文件名拆回列表。 */
@@ -168,6 +173,18 @@ fun isSharedMomentVisible(moment: SharedMoment, viewerId: Long, viewerTagIds: Se
         else -> false
     }
 }
+
+/**
+ * 当前醒着的成员 [viewerId] 能否删除这条动态：
+ *  - 以某位成员身份发布（authorMemberId 非空）时，只有这位成员账号本人能删；
+ *  - 以普通联系人身份发布（authorMemberId 为空）时，只有这条动态所属世界的主人能删。
+ */
+fun canDeleteSharedMoment(moment: SharedMoment, viewerId: Long): Boolean =
+    if (moment.authorMemberId != null) {
+        moment.authorMemberId == viewerId
+    } else {
+        moment.ownerMemberId == viewerId
+    }
 
 @Dao
 interface SharedMomentDao {
