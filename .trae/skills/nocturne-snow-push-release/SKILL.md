@@ -57,10 +57,14 @@ description: 长夜听雪（Nocturne Snow）项目的提交、推送与发布流
 - v0.2.0（129bf6b）：0.2.0 版本
 - v0.2.1（b37ba47）：AI 工作区 MCP、多模态看图、模型列表与 AI 发表情/文件能力
 - v0.3.0（da0851a）：chore: 发布 0.3.0 版本
-- v0.4.1（本次）：0.4.0 改动（看图修复、输入框改版、MCP 看图、视频消息）+ 0.4.1 微调（朋友圈视频、邀请/管理员提示收敛、解包仅管理员、朋友圈删除权限）
+- v0.4.1（959d233）：0.4.0 改动（看图修复、输入框改版、MCP 看图、视频消息）+ 0.4.1 微调（朋友圈视频、邀请/管理员提示收敛、解包仅管理员、朋友圈删除权限）+ 新增发版 skill
 
 ### 注意
 - 调试截图 `.tmp_*.png`、临时解包目录 `.tmp_*` 提交前删干净
 - 工作记录 `.workbuddy/` 不入库
-- `.trae/skills/` 随仓库提交，换机也能延续这套流程
+- `.trae/skills/` 随仓库提交（不在 .gitignore 里），换机也能延续这套流程
 - 多轮未发版的改动合并成一次发版时，版本号取最终值（如 0.4.0 + 0.4.1 微调合并发 v0.4.1），提交说明里写清涵盖内容
+- 单测绿不绿别只看 BUILD SUCCESSFUL：从 `app/build/test-results/testDebugUnitTest/*.xml` 汇总 tests/failures/errors 数量确认
+- 构建是 UP-TO-DATE 时用 `Get-FileHash` 对比 `app/build/outputs/apk/release/app-release.apk` 与 `release/NocturneSnow-v<版本>-release.apk`，一致就不用重复复制
+- 提交信息可用多个 `-m` 分段：标题一行 + 按版本列改动；tag 打在提交后，再分别 push main 与 tag
+- 推送后 `git ls-remote --tags origin` + `git status -sb` 确认远程 tag 与本地同步
