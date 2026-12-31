@@ -93,6 +93,12 @@ data class Message(
     @ColumnInfo(defaultValue = "''") val quoteText: String = "",
     /** 私聊里 @ 到的对象及当时名字快照（编码见 [MentionCodec]）；空字符串表示没有 @。 */
     @ColumnInfo(defaultValue = "''") val mentions: String = "",
+    /** 跨成员世界的稳定消息标识：镜像到对方世界时原样带上，撤回时据此两边一起删。 */
+    @ColumnInfo(defaultValue = "''") val syncId: String = "",
+    /** 代发归属：以别人身份说话时，实际发出这条消息的账号名字快照；空字符串表示本人身份发的。 */
+    @ColumnInfo(defaultValue = "''") val actorName: String = "",
+    /** 代发归属：实际发出这条消息的账号成员 id；null 表示本人身份发的。 */
+    val actorMemberId: Long? = null,
 ) {
     val fromMe: Boolean get() = senderContactId == null
 
@@ -207,12 +213,83 @@ data class GroupMessage(
     @ColumnInfo(defaultValue = "1") val mentionRead: Boolean = true,
     /** @ 本世界主人时的名字快照，用于「@你」标签与列表标记。 */
     @ColumnInfo(defaultValue = "''") val mentionName: String = "",
+    /** 引用回复时显示的原话摘要；空字符串表示不引用。 */
+    @ColumnInfo(defaultValue = "''") val quoteText: String = "",
+    /** 跨成员世界的稳定消息标识：镜像到其他成员世界时原样带上（撤回 / 群精华对账用）。 */
+    @ColumnInfo(defaultValue = "''") val syncId: String = "",
+    /** 代发归属：以别人身份说话时，实际发出这条消息的账号名字快照；空字符串表示本人身份发的。 */
+    @ColumnInfo(defaultValue = "''") val actorName: String = "",
+    /** 代发归属：实际发出这条消息的账号成员 id；null 表示本人身份发的。 */
+    val actorMemberId: Long? = null,
 ) {
     val fromMe: Boolean get() = senderContactId == null
 
     companion object {
         /** 镜像消息里外部普通联系人的哨兵发送人 id：当前世界通讯录里没有对应联系人。 */
         const val EXTERNAL_SENDER = -1L
+    }
+}
+
+/* ----------------------------------------------------------------------------
+ * 群权限：群管理员按成员 id 记录，跨成员世界同步；全员群的管理员直接沿用应用管理员
+ * ------------------------------------------------------------------------- */
+
+@Entity(
+    tableName = "group_admins",
+    primaryKeys = ["groupId", "memberId"],
+    foreignKeys = [
+        ForeignKey(
+            entity = Group::class,
+            parentColumns = ["id"],
+            childColumns = ["groupId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [Index("groupId")],
+)
+data class GroupAdmin(
+    val groupId: Long,
+    val memberId: Long,
+)
+
+/* ----------------------------------------------------------------------------
+ * 群精华：管理员标记的聊天亮点，群内跨成员世界共享；内容做快照，原消息撤回/清空后仍能展示
+ * ------------------------------------------------------------------------- */
+
+@Entity(
+    tableName = "group_essence",
+    foreignKeys = [
+        ForeignKey(
+            entity = Group::class,
+            parentColumns = ["id"],
+            childColumns = ["groupId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [Index("groupId")],
+)
+data class GroupEssence(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val groupId: Long,
+    /** 对应原群消息的 syncId，用于跨世界同步与移除。 */
+    val syncId: String = "",
+    val senderName: String = "",
+    val senderTint: String = "",
+    val senderAvatar: String = "",
+    /** TEXT / IMAGE / VIDEO / VOICE / STICKER / FILE */
+    val kind: String = Message.KIND_TEXT,
+    val text: String = "",
+    /** 快照媒体文件名（相对当前成员媒体目录）；图片/视频/文件落盘时复制进精华专属子目录。 */
+    val media: String? = null,
+    val durationMs: Int = 0,
+    /** 原消息的发送时间，精华页按它倒序展示。 */
+    val messageAt: Long = 0L,
+    val markedAt: Long = 0L,
+    /** 加精华的操作人名字快照，展示「由谁标记」用。 */
+    val markedByName: String = "",
+) {
+    companion object {
+        const val ESSENCE_MEDIA_PREFIX = "essence/"
     }
 }
 
@@ -832,6 +909,15 @@ interface MessageDao {
 
     @Query("DELETE FROM messages WHERE conversationId = :conversationId")
     suspend fun deleteOf(conversationId: Long)
+
+    @Query("SELECT * FROM messages WHERE syncId = :syncId AND syncId != '' LIMIT 1")
+    suspend fun bySyncId(syncId: String): Message?
+
+    @Query("DELETE FROM messages WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("SELECT * FROM messages WHERE media = :media LIMIT 1")
+    suspend fun firstUsingMedia(media: String): Message?
 }
 
 @Dao
@@ -964,6 +1050,61 @@ interface GroupDao {
 
     @Query("SELECT media FROM group_messages WHERE groupId = :groupId AND media IS NOT NULL")
     suspend fun mediaOf(groupId: Long): List<String>
+
+    @Query("SELECT * FROM group_messages WHERE syncId = :syncId AND syncId != '' LIMIT 1")
+    suspend fun messageBySyncId(syncId: String): GroupMessage?
+
+    @Query("DELETE FROM group_messages WHERE id = :id")
+    suspend fun deleteMessage(id: Long)
+
+    @Query("DELETE FROM group_messages WHERE syncId = :syncId AND syncId != ''")
+    suspend fun deleteMessagesBySyncId(syncId: String)
+
+    @Query("SELECT * FROM group_messages WHERE media = :media LIMIT 1")
+    suspend fun firstMessageUsingMedia(media: String): GroupMessage?
+
+    /* ---------------- 群管理员 ---------------- */
+
+    @Query("SELECT memberId FROM group_admins WHERE groupId = :groupId")
+    fun observeAdminIds(groupId: Long): Flow<List<Long>>
+
+    @Query("SELECT memberId FROM group_admins WHERE groupId = :groupId")
+    suspend fun adminIds(groupId: Long): List<Long>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertAdmins(admins: List<GroupAdmin>)
+
+    @Query("DELETE FROM group_admins WHERE groupId = :groupId AND memberId = :memberId")
+    suspend fun deleteAdmin(groupId: Long, memberId: Long)
+
+    @Query("DELETE FROM group_admins WHERE groupId = :groupId")
+    suspend fun clearAdmins(groupId: Long)
+
+    /* ---------------- 群精华 ---------------- */
+
+    @Query("SELECT * FROM group_essence WHERE groupId = :groupId ORDER BY messageAt DESC, id DESC")
+    fun observeEssence(groupId: Long): Flow<List<GroupEssence>>
+
+    @Query("SELECT * FROM group_essence WHERE groupId = :groupId ORDER BY messageAt DESC, id DESC")
+    suspend fun essenceOf(groupId: Long): List<GroupEssence>
+
+    @Query("SELECT * FROM group_essence WHERE groupId = :groupId AND syncId = :syncId LIMIT 1")
+    suspend fun essenceBySyncId(groupId: Long, syncId: String): GroupEssence?
+
+    @Query("SELECT * FROM group_essence WHERE groupId = :groupId AND id = :id LIMIT 1")
+    suspend fun essenceById(groupId: Long, id: Long): GroupEssence?
+
+    @Insert
+    suspend fun insertEssence(essence: GroupEssence): Long
+
+    @Query("DELETE FROM group_essence WHERE id = :id")
+    suspend fun deleteEssenceById(id: Long)
+
+    @Query("DELETE FROM group_essence WHERE groupId = :groupId AND syncId = :syncId AND syncId != ''")
+    suspend fun deleteEssenceBySyncId(groupId: Long, syncId: String)
+
+    @Query("SELECT * FROM group_essence WHERE media = :media LIMIT 1")
+    suspend fun firstEssenceUsingMedia(media: String): GroupEssence?
 }
 
 @Dao
@@ -1178,8 +1319,9 @@ interface MomentDao {
         GroupPoll::class, GroupPollOption::class, GroupPollVote::class,
         Sticker::class,
         Moment::class, MomentLike::class, MomentComment::class,
+        GroupAdmin::class, GroupEssence::class,
     ],
-    version = 12,
+    version = 13,
     exportSchema = false,
 )
 abstract class MemberDatabase : RoomDatabase() {
@@ -1431,11 +1573,44 @@ abstract class MemberDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * 版本 12 → 13：代发归属、跨世界消息对账 id、群消息引用摘要，以及群管理员与群精华两张表。
+         * 只加列、建表，不动旧消息与旧群；旧群的初始管理员由 Vault 打开成员世界时补。
+         */
+        val MIGRATION_12_13 = object : Migration(12, 13) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `messages` ADD COLUMN `syncId` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `messages` ADD COLUMN `actorName` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `messages` ADD COLUMN `actorMemberId` INTEGER")
+                db.execSQL("ALTER TABLE `group_messages` ADD COLUMN `quoteText` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `group_messages` ADD COLUMN `syncId` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `group_messages` ADD COLUMN `actorName` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `group_messages` ADD COLUMN `actorMemberId` INTEGER")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `group_admins` (" +
+                        "`groupId` INTEGER NOT NULL, `memberId` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`groupId`, `memberId`), " +
+                        "FOREIGN KEY(`groupId`) REFERENCES `groups`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_group_admins_groupId` ON `group_admins` (`groupId`)")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `group_essence` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`groupId` INTEGER NOT NULL, `syncId` TEXT NOT NULL, " +
+                        "`senderName` TEXT NOT NULL, `senderTint` TEXT NOT NULL, `senderAvatar` TEXT NOT NULL, " +
+                        "`kind` TEXT NOT NULL, `text` TEXT NOT NULL, `media` TEXT, `durationMs` INTEGER NOT NULL, " +
+                        "`messageAt` INTEGER NOT NULL, `markedAt` INTEGER NOT NULL, `markedByName` TEXT NOT NULL, " +
+                        "FOREIGN KEY(`groupId`) REFERENCES `groups`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_group_essence_groupId` ON `group_essence` (`groupId`)")
+            }
+        }
+
         val MIGRATIONS: Array<Migration> =
             arrayOf(
                 MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5,
                 MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10,
-                MIGRATION_10_11, MIGRATION_11_12,
+                MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13,
             )
     }
 }

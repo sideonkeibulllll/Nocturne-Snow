@@ -179,14 +179,6 @@ fun SearchScreen(
                 Modifier.weight(1f).fillMaxWidth(),
                 contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp),
             ) {
-                if (showHint) {
-                    item(key = "hint") {
-                        InfoBanner(
-                            "搜一搜这个身份里的对话与联系人",
-                            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                        )
-                    }
-                }
                 if (result.contacts.isNotEmpty()) {
                     item(key = "contacts-title") {
                         SectionTitle("联系人 · ${result.contacts.size}", Modifier.padding(horizontal = 4.dp))

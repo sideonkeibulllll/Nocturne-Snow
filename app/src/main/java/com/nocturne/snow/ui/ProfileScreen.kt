@@ -159,10 +159,6 @@ fun SelfProfileScreen(
             )
         }
 
-        InfoBanner(
-            "换身份不是点一下的事：会先打开身份面板，按住另一位成员，等圆环走满才会换成 TA。",
-            Modifier.padding(horizontal = 20.dp).padding(top = 16.dp),
-        )
         Spacer(Modifier.height(24.dp))
     }
 
@@ -364,16 +360,6 @@ fun ContactProfileScreen(
                     { confirmDelete = true },
                     variant = BtnVariant.Outlined,
                     modifier = Modifier.fillMaxWidth(),
-                )
-            } else if (departed) {
-                InfoBanner(
-                    "TA 已经离开，消息发不出去了；历史对话仍然保留。",
-                    Modifier.fillMaxWidth(),
-                )
-            } else {
-                InfoBanner(
-                    "TA 是同住成员，要请 TA 离开请在身份面板里操作。",
-                    Modifier.fillMaxWidth(),
                 )
             }
         }

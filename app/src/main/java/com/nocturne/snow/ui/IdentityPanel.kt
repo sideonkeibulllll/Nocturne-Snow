@@ -107,12 +107,6 @@ fun IdentityPanel(
             title = "此刻醒着的是「${current.name}」",
             subtitle = "换身份不是点一下的事。按住另一位成员，等圆环走满，才会换成 TA。",
         ) {
-            if (!canRemove) {
-                InfoBanner(
-                    "只有管理员可以请成员离开",
-                    Modifier.fillMaxWidth().padding(bottom = 10.dp),
-                )
-            }
             members.forEach { member ->
                 MemberRow(
                     member = member,
@@ -301,7 +295,6 @@ private fun MemberRow(
                     modifier = Modifier.weight(1f, fill = false),
                 )
                 if (member.isAi) QTag("AI")
-                if (member.isAdmin) QTag("管理员", color = q.primary)
             }
             Text(
                 when {

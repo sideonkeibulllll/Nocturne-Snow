@@ -19,6 +19,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
@@ -193,6 +194,11 @@ fun ChatScreen(
     var pollsOpen by remember(conversationId) { mutableStateOf(false) }
     // 搜索跳转过来的短暂高亮：只影响这一条消息的强调色，不改变其他行为
     var highlightedId by remember(conversationId) { mutableStateOf<Long?>(null) }
+    // 长按消息菜单 / 引用 / 转发
+    val showAttribution by vault.showAttribution.collectAsStateWithLifecycle()
+    var actionTarget by remember { mutableStateOf<Message?>(null) }
+    var quoteTarget by remember { mutableStateOf<String?>(null) }
+    var forwardTarget by remember { mutableStateOf<Message?>(null) }
 
     val stickers by store.observeStickers().collectAsStateWithLifecycle(initialValue = emptyList())
 
@@ -268,11 +274,13 @@ fun ChatScreen(
                 val isVideo = runCatching {
                     context.contentResolver.getType(uri)?.startsWith("video/") == true
                 }.getOrDefault(false)
+                val quoted = quoteTarget.orEmpty()
                 val ok = if (isVideo) {
-                    vault.sendVideo(conversationId, speakerState.value, uri)
+                    vault.sendVideo(conversationId, speakerState.value, uri, quoteText = quoted)
                 } else {
-                    vault.sendImage(conversationId, speakerState.value, uri)
+                    vault.sendImage(conversationId, speakerState.value, uri, quoteText = quoted)
                 }
+                if (ok) quoteTarget = null
                 if (!ok) {
                     val gone = runCatching { vault.isContactDeparted(conversationId) }.getOrDefault(false)
                     toast(
@@ -297,7 +305,8 @@ fun ChatScreen(
                     context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
                 val name = fileNameOf(context, uri)
-                val ok = vault.sendFile(conversationId, speakerState.value, uri, name)
+                val ok = vault.sendFile(conversationId, speakerState.value, uri, name, quoteText = quoteTarget.orEmpty())
+                if (ok) quoteTarget = null
                 if (!ok) {
                     val gone = runCatching { vault.isContactDeparted(conversationId) }.getOrDefault(false)
                     toast(
@@ -327,8 +336,10 @@ fun ChatScreen(
             return
         }
         val asContact = speakerState.value
+        val quoted = quoteTarget.orEmpty()
         scope.launch {
-            val result = vault.send(conversationId, asContact, Content.Sticker(builtinId = builtinId, file = file))
+            val result = vault.send(conversationId, asContact, Content.Sticker(builtinId = builtinId, file = file), quoteText = quoted)
+            if (result.isSuccess) quoteTarget = null
             if (result.isFailure) {
                 toast(
                     if (result.exceptionOrNull() is Vault.ContactGoneException) {
@@ -345,10 +356,12 @@ fun ChatScreen(
         val toSend = input.text.trim()
         if (toSend.isEmpty()) return
         val asContact = speakerState.value
+        val quoted = quoteTarget.orEmpty()
         input = TextFieldValue("")
         lastCursor = 0
+        quoteTarget = null
         scope.launch {
-            val result = vault.send(conversationId, asContact, Content.Text(toSend))
+            val result = vault.send(conversationId, asContact, Content.Text(toSend), quoteText = quoted)
             if (result.isFailure) {
                 if (result.exceptionOrNull() is Vault.ContactGoneException) {
                     toast("TA 已经离开，消息发不出去")
@@ -428,8 +441,10 @@ fun ChatScreen(
             return
         }
         val asContact = speakerState.value
+        val quoted = quoteTarget.orEmpty()
         scope.launch {
-            val sent = vault.send(conversationId, asContact, Content.Voice(result.file, result.durationMs))
+            val sent = vault.send(conversationId, asContact, Content.Voice(result.file, result.durationMs), quoteText = quoted)
+            if (sent.isSuccess) quoteTarget = null
             if (sent.isFailure) {
                 toast(
                     if (sent.exceptionOrNull() is Vault.ContactGoneException) {
@@ -609,6 +624,8 @@ fun ChatScreen(
                                 stickerTick = stickers,
                                 highlighted = message.id == highlightedId,
                                 canRetry = !readOnly,
+                                showAttribution = showAttribution,
+                                onLongPress = { if (!readOnly) actionTarget = message },
                                 onRetry = {
                                     scope.launch {
                                         val ok = when (message.kind) {
@@ -659,6 +676,9 @@ fun ChatScreen(
                     .navigationBarsPadding()
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             ) {
+                quoteTarget?.let { quoted ->
+                    QuoteBar(text = quoted, onCancel = { quoteTarget = null })
+                }
                 AnimatedVisibility(visible = speakAsOther) {
                     Row(
                         Modifier
@@ -931,6 +951,54 @@ fun ChatScreen(
                 onDismiss = { pollsOpen = false },
             )
         }
+
+        actionTarget?.let { target ->
+        MessageActionSheet(
+            preview = messagePreviewText(target.kind, target.text, target.durationMs),
+            canCopy = target.kind == Message.KIND_TEXT,
+            canRecall = !readOnly && canRecallNow(target.fromMe, target.actorMemberId, me.id, target.createdAt),
+            canEssence = false,
+            onCopy = {
+                copyTextToClipboard(context, target.text)
+                actionTarget = null
+                toast("已复制")
+            },
+            onQuote = {
+                quoteTarget = quoteOfPrivate(target)
+                actionTarget = null
+            },
+            onForward = {
+                forwardTarget = target
+                actionTarget = null
+            },
+            onRecall = {
+                actionTarget = null
+                scope.launch {
+                    val ok = vault.recallMessage(target.id)
+                    toast(if (ok) "已撤回" else "撤不回了：只能撤回自己账号 5 分钟内发出的消息")
+                }
+            },
+            onEssence = {},
+            onDismiss = { actionTarget = null },
+        )
+        }
+
+        forwardTarget?.let { target ->
+            ForwardPickSheet(
+                vault = vault,
+                member = me,
+                store = store,
+                excludeConversationId = conversationId,
+                onDismiss = { forwardTarget = null },
+                onPick = { toGroup, id, name ->
+                    forwardTarget = null
+                    scope.launch {
+                        val ok = vault.forwardPrivateMessage(target.id, toGroup, id)
+                        toast(if (ok) "已转发给「$name」" else "转发失败，再试一次")
+                    }
+                },
+            )
+        }
     }
 
     when (confirm) {
@@ -1072,6 +1140,7 @@ internal fun DateChip(timestamp: Long) {
     }
 }
 
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun MessageBubble(
     message: Message,
@@ -1081,6 +1150,8 @@ private fun MessageBubble(
     stickerTick: Any? = null,
     highlighted: Boolean = false,
     canRetry: Boolean = true,
+    showAttribution: Boolean = false,
+    onLongPress: (() -> Unit)? = null,
     onRetry: () -> Unit,
     onOpenImage: (File) -> Unit,
     onPlayError: () -> Unit,
@@ -1169,7 +1240,7 @@ private fun MessageBubble(
                     ),
             ) {
                 when (message.kind) {
-                    Message.KIND_IMAGE -> ImageBody(message, store, fromMe, canRetry, onRetry, onOpenImage)
+                    Message.KIND_IMAGE -> ImageBody(message, store, fromMe, canRetry, onRetry, onOpenImage, onLongPress)
                     Message.KIND_VIDEO -> VideoBubble(
                         media = message.media,
                         durationMs = message.durationMs,
@@ -1179,8 +1250,9 @@ private fun MessageBubble(
                         canRetry = canRetry,
                         onRetry = onRetry,
                         onOpen = onOpenVideo,
+                        onLongPress = onLongPress,
                     )
-                    Message.KIND_VOICE -> VoiceBody(message, store, player, onPlayError)
+                    Message.KIND_VOICE -> VoiceBody(message, store, player, onPlayError, onLongPress)
                     Message.KIND_FILE -> FileBubble(
                         fileName = message.text,
                         media = message.media,
@@ -1189,21 +1261,43 @@ private fun MessageBubble(
                         store = store,
                         canRetry = canRetry,
                         onRetry = onRetry,
+                        onLongPress = onLongPress,
                     )
-                    Message.KIND_STICKER -> StickerBubbleArt(
-                        text = message.text,
-                        media = message.media,
-                        store = store,
-                        tick = stickerTick,
-                    )
+                    Message.KIND_STICKER -> Box(
+                        Modifier.then(
+                            if (onLongPress != null) {
+                                Modifier.combinedClickable(onClick = {}, onLongClick = onLongPress)
+                            } else {
+                                Modifier
+                            },
+                        ),
+                    ) {
+                        StickerBubbleArt(
+                            text = message.text,
+                            media = message.media,
+                            store = store,
+                            tick = stickerTick,
+                        )
+                    }
                     else -> {
                         val mentionColor = if (fromMe) q.onPrimary else q.primary
-                        Text(
-                            mentionAnnotated(message.text, mentionNames, mentionColor),
-                            style = QType.body,
-                            color = textColor,
-                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
-                        )
+                        Box(
+                            Modifier
+                                .then(
+                                    if (onLongPress != null) {
+                                        Modifier.combinedClickable(onClick = {}, onLongClick = onLongPress)
+                                    } else {
+                                        Modifier
+                                    },
+                                )
+                                .padding(horizontal = 13.dp, vertical = 10.dp),
+                        ) {
+                            Text(
+                                mentionAnnotated(message.text, mentionNames, mentionColor),
+                                style = QType.body,
+                                color = textColor,
+                            )
+                        }
                     }
                 }
             }
@@ -1227,10 +1321,14 @@ private fun MessageBubble(
                     Text("没发出去", style = QType.monoSmall, color = q.error)
                 }
             }
+            if (showAttribution && message.actorName.isNotBlank()) {
+                AttributionLine(message.actorName)
+            }
         }
     }
 }
 
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun ImageBody(
     message: Message,
@@ -1239,6 +1337,7 @@ private fun ImageBody(
     canRetry: Boolean,
     onRetry: () -> Unit,
     onOpenImage: (File) -> Unit,
+    onLongPress: (() -> Unit)? = null,
 ) {
     val q = LocalQ.current
     val file = message.media?.let { store.mediaFile(it) }
@@ -1254,11 +1353,25 @@ private fun ImageBody(
             contentScale = ContentScale.Crop,
             modifier = Modifier
                 .size(width.dp, height.dp)
-                .clickable { file?.let(onOpenImage) },
+                .then(
+                    if (onLongPress != null) {
+                        Modifier.combinedClickable(onClick = { file?.let(onOpenImage) }, onLongClick = onLongPress)
+                    } else {
+                        Modifier.clickable { file?.let(onOpenImage) }
+                    },
+                ),
         )
     } else {
         Box(
-            Modifier.size(200.dp, 140.dp),
+            Modifier
+                .size(200.dp, 140.dp)
+                .then(
+                    if (onLongPress != null) {
+                        Modifier.combinedClickable(onClick = {}, onLongClick = onLongPress)
+                    } else {
+                        Modifier
+                    },
+                ),
             contentAlignment = Alignment.Center,
         ) {
             when (message.status) {
@@ -1285,7 +1398,13 @@ private fun ImageBody(
 }
 
 @Composable
-private fun VoiceBody(message: Message, store: MemberStore, player: VoicePlayer, onPlayError: () -> Unit) {
+private fun VoiceBody(
+    message: Message,
+    store: MemberStore,
+    player: VoicePlayer,
+    onPlayError: () -> Unit,
+    onLongPress: (() -> Unit)? = null,
+) {
     VoiceContent(
         messageId = message.id,
         durationMs = message.durationMs,
@@ -1294,6 +1413,7 @@ private fun VoiceBody(message: Message, store: MemberStore, player: VoicePlayer,
         player = player,
         fromMe = message.fromMe,
         onPlayError = onPlayError,
+        onLongPress = onLongPress,
     )
 }
 
@@ -1301,6 +1421,7 @@ private fun VoiceBody(message: Message, store: MemberStore, player: VoicePlayer,
  * 私聊与群聊共用的语音条：点击播放 / 暂停（同一时刻只播一条），
  * 播放中波形按进度着色，并显示总时长与已播进度。
  */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 internal fun VoiceContent(
     messageId: Long,
@@ -1310,6 +1431,7 @@ internal fun VoiceContent(
     player: VoicePlayer,
     fromMe: Boolean,
     onPlayError: () -> Unit,
+    onLongPress: (() -> Unit)? = null,
 ) {
     val q = LocalQ.current
     val playingId by player.playingId.collectAsStateWithLifecycle()
@@ -1317,19 +1439,26 @@ internal fun VoiceContent(
     val playing = playingId == messageId
     val seconds = VoicePlayer.seconds(durationMs).coerceAtLeast(1)
     val file = media?.let { store.mediaFile(it) }
+    val play = {
+        if (file == null || !file.exists()) {
+            onPlayError()
+        } else {
+            try {
+                player.toggle(messageId, file)
+            } catch (e: IllegalStateException) {
+                onPlayError()
+            }
+        }
+    }
     Row(
         Modifier
-            .clickable {
-                if (file == null || !file.exists()) {
-                    onPlayError()
+            .then(
+                if (onLongPress != null) {
+                    Modifier.combinedClickable(onClick = play, onLongClick = onLongPress)
                 } else {
-                    try {
-                        player.toggle(messageId, file)
-                    } catch (e: IllegalStateException) {
-                        onPlayError()
-                    }
-                }
-            }
+                    Modifier.clickable(onClick = play)
+                },
+            )
             .heightIn(min = 44.dp)
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,

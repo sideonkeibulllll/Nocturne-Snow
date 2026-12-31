@@ -95,6 +95,8 @@ fun MemberSpace(
     var aiWorkspaceOpen by rememberSaveable { mutableStateOf(false) }
     // 解包查看已删除的文字（全屏，从设置页滑入）
     var keptOpen by rememberSaveable { mutableStateOf(false) }
+    // 关于 · 特殊机制（从设置页滑入，盖在设置页之上）
+    var aboutOpen by rememberSaveable { mutableStateOf(false) }
     var contactProfileId by rememberSaveable { mutableStateOf<Long?>(null) }
     var lastContactProfileId by remember { mutableStateOf<Long?>(null) }
     var panel by remember { mutableStateOf(false) }
@@ -136,6 +138,7 @@ fun MemberSpace(
         aiSettingsOpen = false
         aiWorkspaceOpen = false
         keptOpen = false
+        aboutOpen = false
         contactProfileId = null
         groupChatId = null
         pendingGroupHighlight = null
@@ -213,6 +216,7 @@ fun MemberSpace(
         aiSettingsOpen = false
         aiWorkspaceOpen = false
         keptOpen = false
+        aboutOpen = false
         contactProfileId = null
         chatId = null
         pendingChatHighlight = null
@@ -449,6 +453,7 @@ fun MemberSpace(
                 onHighlightConsumed = { pendingGroupHighlight = null },
                 openPolls = pendingGroupPolls,
                 onOpenPollsConsumed = { pendingGroupPolls = false },
+                onOpenProfile = { contactProfileId = it },
             )
         }
     }
@@ -484,6 +489,20 @@ fun MemberSpace(
             onBack = { settingsOpen = false },
             onOpenKept = { if (member.isAdmin) keptOpen = true },
             onOpenAiSettings = { aiSettingsOpen = true },
+            onOpenAbout = { aboutOpen = true },
+        )
+    }
+
+    // 关于 · 特殊机制：从设置页的「关于」滑入，盖在设置页之上；返回键回到设置页
+    AnimatedVisibility(
+        visible = aboutOpen,
+        enter = slideInHorizontally(tween(380, easing = QEase.emphasized)) { it } + fadeIn(tween(200)),
+        exit = slideOutHorizontally(tween(220, easing = QEase.accel)) { it } + fadeOut(tween(160)),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        AboutScreen(
+            vault = vault,
+            onBack = { aboutOpen = false },
         )
     }
 
@@ -806,6 +825,7 @@ fun MemberSpace(
                     aiSettingsOpen = false
                     aiWorkspaceOpen = false
                     keptOpen = false
+                    aboutOpen = false
                     contactProfileId = null
                     groupChatId = null
                     pendingChatHighlight = null

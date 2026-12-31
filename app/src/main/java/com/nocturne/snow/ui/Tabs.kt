@@ -455,12 +455,6 @@ fun ContactsTab(
         val members = contacts.filter { it.memberId != null }
         val others = contacts.filter { it.memberId == null }
         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 24.dp)) {
-            item {
-                InfoBanner(
-                    "成员之间自动互为好友。管理员在「我」里请新成员住进来后，所有人的通讯录里都会多出 TA；右上角的「+」只用来添加自定义联系人。",
-                    Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-                )
-            }
             if (contacts.isEmpty()) {
                 item {
                     EmptyState(

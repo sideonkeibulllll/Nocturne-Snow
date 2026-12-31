@@ -97,12 +97,6 @@ fun KeptScreen(
                 Modifier.weight(1f).fillMaxWidth(),
                 contentPadding = PaddingValues(horizontal = 20.dp, vertical = 4.dp),
             ) {
-                item(key = "hint") {
-                    InfoBanner(
-                        "这里只是只读留存：暗存的内容不会出现在会话列表、聊天页或搜索里。",
-                        Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 8.dp),
-                    )
-                }
                 groups.forEach { (key, list) ->
                     item(key = "src:${key.first}:${key.second}") {
                         SourceHeader(type = key.first, name = key.second, count = list.size)

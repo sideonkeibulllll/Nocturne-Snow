@@ -5,9 +5,11 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -83,6 +85,7 @@ internal fun openFileWithSystem(context: Context, file: File): Boolean = runCatc
  * 私聊与群聊共用的文件气泡内容：文档图标 + 原始文件名 + 文件大小（已发出时），
  * 发送中显示小进度圈，失败显示「没发出去」与可点的「重发」；点气泡用系统查看器打开。
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun FileBubble(
     fileName: String,
@@ -92,6 +95,7 @@ internal fun FileBubble(
     store: MemberStore,
     canRetry: Boolean,
     onRetry: () -> Unit,
+    onLongPress: (() -> Unit)? = null,
 ) {
     val q = LocalQ.current
     val context = LocalContext.current
@@ -109,20 +113,23 @@ internal fun FileBubble(
     val sizeText = remember(file) { file?.let { formatFileSize(it.length()) }.orEmpty() }
     val accent = if (fromMe) q.onPrimary else q.primary
     val dim = if (fromMe) q.onPrimary.copy(alpha = 0.78f) else q.inkSoft
+    val open = {
+        val target = file
+        if (target == null) {
+            toast("这个文件找不到了")
+        } else if (!openFileWithSystem(context, target)) {
+            toast("没有能打开这种文件的应用")
+        }
+    }
     Row(
         Modifier
             .then(
-                if (status == Message.STATUS_SENT) {
-                    Modifier.clickable {
-                        val target = file
-                        if (target == null) {
-                            toast("这个文件找不到了")
-                        } else if (!openFileWithSystem(context, target)) {
-                            toast("没有能打开这种文件的应用")
-                        }
-                    }
-                } else {
-                    Modifier
+                when {
+                    status == Message.STATUS_SENT && onLongPress != null ->
+                        Modifier.combinedClickable(onClick = open, onLongClick = onLongPress)
+                    status == Message.STATUS_SENT -> Modifier.clickable(onClick = open)
+                    onLongPress != null -> Modifier.combinedClickable(onClick = {}, onLongClick = onLongPress)
+                    else -> Modifier
                 },
             )
             .padding(horizontal = 12.dp, vertical = 10.dp),

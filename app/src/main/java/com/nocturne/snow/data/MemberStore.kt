@@ -90,6 +90,9 @@ class MemberStore(
     private val stickers = db.stickerDao()
     private val moments = db.momentDao()
 
+    /** 跨成员世界对账用的消息稳定标识（32 位小写十六进制）。 */
+    private fun newSyncId(): String = UUID.randomUUID().toString().replace("-", "")
+
     fun observeContacts(): Flow<List<Contact>> = contacts.observeAll()
     fun observeConversations(): Flow<List<ConversationRow>> = conversations.observeAll()
     /** 活跃会话（不含已封存）：会话列表用这个。 */
@@ -244,6 +247,9 @@ class MemberStore(
         status: String = Message.STATUS_SENT,
         quoteText: String = "",
         mentions: String = "",
+        syncId: String = "",
+        actorName: String = "",
+        actorMemberId: Long? = null,
     ): Message {
         var insertedId = 0L
         db.withTransaction {
@@ -260,6 +266,9 @@ class MemberStore(
                     status = status,
                     quoteText = quoteText,
                     mentions = mentions,
+                    syncId = syncId.ifBlank { newSyncId() },
+                    actorName = actorName,
+                    actorMemberId = actorMemberId,
                 ),
             )
             val conv = conversations.byId(conversationId) ?: return@withTransaction
@@ -277,7 +286,17 @@ class MemberStore(
     }
 
     /** 先登记一条「发送中」的占位消息（图片落盘期间使用），随后用 [finalize] 补全。 */
-    suspend fun insertPending(conversationId: Long, senderContactId: Long?, kind: String, placeholder: String, createdAt: Long): Long {
+    suspend fun insertPending(
+        conversationId: Long,
+        senderContactId: Long?,
+        kind: String,
+        placeholder: String,
+        createdAt: Long,
+        quoteText: String = "",
+        syncId: String = "",
+        actorName: String = "",
+        actorMemberId: Long? = null,
+    ): Long {
         var id = 0L
         db.withTransaction {
             id = messages.insert(
@@ -288,6 +307,10 @@ class MemberStore(
                     text = placeholder,
                     createdAt = createdAt,
                     status = Message.STATUS_SENDING,
+                    quoteText = quoteText,
+                    syncId = syncId.ifBlank { newSyncId() },
+                    actorName = actorName,
+                    actorMemberId = actorMemberId,
                 ),
             )
             conversations.byId(conversationId)?.let { conversations.update(it.copy(lastText = "…", lastAt = createdAt)) }
@@ -305,6 +328,10 @@ class MemberStore(
         displayName: String,
         uri: String,
         createdAt: Long,
+        quoteText: String = "",
+        syncId: String = "",
+        actorName: String = "",
+        actorMemberId: Long? = null,
     ): Long {
         var id = 0L
         db.withTransaction {
@@ -317,6 +344,10 @@ class MemberStore(
                     media = uri,
                     createdAt = createdAt,
                     status = Message.STATUS_SENDING,
+                    quoteText = quoteText,
+                    syncId = syncId.ifBlank { newSyncId() },
+                    actorName = actorName,
+                    actorMemberId = actorMemberId,
                 ),
             )
             conversations.byId(conversationId)?.let {
@@ -452,6 +483,9 @@ class MemberStore(
         unread: Boolean,
         quoteText: String = "",
         mentions: String = "",
+        syncId: String = "",
+        actorName: String = "",
+        actorMemberId: Long? = null,
     ) {
         db.withTransaction {
             messages.insert(
@@ -465,6 +499,9 @@ class MemberStore(
                     createdAt = createdAt,
                     quoteText = quoteText,
                     mentions = mentions,
+                    syncId = syncId,
+                    actorName = actorName,
+                    actorMemberId = actorMemberId,
                 ),
             )
             val preview = when (kind) {
@@ -1134,6 +1171,10 @@ class MemberStore(
         mentionMe: Boolean = false,
         mentionRead: Boolean = true,
         mentionName: String = "",
+        quoteText: String = "",
+        syncId: String = "",
+        actorName: String = "",
+        actorMemberId: Long? = null,
     ): GroupMessage {
         var insertedId = 0L
         db.withTransaction {
@@ -1158,6 +1199,10 @@ class MemberStore(
                     mentionMe = mentionMe,
                     mentionRead = mentionRead,
                     mentionName = mentionName,
+                    quoteText = quoteText,
+                    syncId = syncId.ifBlank { newSyncId() },
+                    actorName = actorName,
+                    actorMemberId = actorMemberId,
                 ),
             )
             val who = speakerLabel(senderContactId)
@@ -1176,7 +1221,17 @@ class MemberStore(
     }
 
     /** 群聊图片先登记「发送中」占位，落盘后由 [finalizeGroup] 补全。 */
-    suspend fun insertGroupPending(groupId: Long, senderContactId: Long?, kind: String, placeholder: String, createdAt: Long): Long {
+    suspend fun insertGroupPending(
+        groupId: Long,
+        senderContactId: Long?,
+        kind: String,
+        placeholder: String,
+        createdAt: Long,
+        quoteText: String = "",
+        syncId: String = "",
+        actorName: String = "",
+        actorMemberId: Long? = null,
+    ): Long {
         var id = 0L
         db.withTransaction {
             val sender = senderContactId?.let { contacts.byId(it) }
@@ -1190,6 +1245,10 @@ class MemberStore(
                     status = Message.STATUS_SENDING,
                     senderName = sender?.name ?: "",
                     senderTint = sender?.tint ?: "",
+                    quoteText = quoteText,
+                    syncId = syncId.ifBlank { newSyncId() },
+                    actorName = actorName,
+                    actorMemberId = actorMemberId,
                 ),
             )
             val who = speakerLabel(senderContactId)
@@ -1208,6 +1267,10 @@ class MemberStore(
         displayName: String,
         uri: String,
         createdAt: Long,
+        quoteText: String = "",
+        syncId: String = "",
+        actorName: String = "",
+        actorMemberId: Long? = null,
     ): Long {
         var id = 0L
         db.withTransaction {
@@ -1223,6 +1286,10 @@ class MemberStore(
                     status = Message.STATUS_SENDING,
                     senderName = sender?.name ?: "",
                     senderTint = sender?.tint ?: "",
+                    quoteText = quoteText,
+                    syncId = syncId.ifBlank { newSyncId() },
+                    actorName = actorName,
+                    actorMemberId = actorMemberId,
                 ),
             )
             val who = speakerLabel(senderContactId)
@@ -1252,6 +1319,10 @@ class MemberStore(
         mentionMe: Boolean = false,
         mentionRead: Boolean = true,
         mentionName: String = "",
+        quoteText: String = "",
+        syncId: String = "",
+        actorName: String = "",
+        actorMemberId: Long? = null,
     ): Long {
         var insertedId = 0L
         db.withTransaction {
@@ -1271,6 +1342,10 @@ class MemberStore(
                     mentionMe = mentionMe,
                     mentionRead = mentionRead,
                     mentionName = mentionName,
+                    quoteText = quoteText,
+                    syncId = syncId,
+                    actorName = actorName,
+                    actorMemberId = actorMemberId,
                 ),
             )
             val who = when {
@@ -1334,6 +1409,164 @@ class MemberStore(
     suspend fun deleteGroup(groupId: Long, keepTexts: Boolean = true) {
         if (keepTexts) keep(keptFromGroup(groupId))
         db.withTransaction { groups.delete(groupId) }
+    }
+
+    /* ------------------------------------------------------------------ 消息对账、撤回与媒体清理 */
+
+    suspend fun messageBySyncId(syncId: String): Message? = if (syncId.isBlank()) null else messages.bySyncId(syncId)
+
+    suspend fun groupMessageBySyncId(syncId: String): GroupMessage? =
+        if (syncId.isBlank()) null else groups.messageBySyncId(syncId)
+
+    /** 给旧版本留下的、还没有 syncId 的群消息补一个对账标识（加群精华时按需补）。 */
+    suspend fun setGroupMessageSyncId(messageId: Long, syncId: String) {
+        if (syncId.isBlank()) return
+        val m = groups.message(messageId) ?: return
+        if (m.syncId != syncId) groups.updateMessage(m.copy(syncId = syncId))
+    }
+
+    /** 撤回：直接从库里删掉一条私聊消息（不进暗存），随后刷新会话预览。 */
+    suspend fun deleteMessageHard(messageId: Long) {
+        val m = messages.byId(messageId) ?: return
+        messages.deleteById(messageId)
+        refreshConversationPreview(m.conversationId)
+    }
+
+    /** 撤回：按 syncId 删掉镜像过来的私聊消息（不进暗存）。 */
+    suspend fun deleteMessageBySyncId(syncId: String) {
+        val m = messageBySyncId(syncId) ?: return
+        messages.deleteById(m.id)
+        refreshConversationPreview(m.conversationId)
+    }
+
+    /** 撤回：直接从库里删掉一条群消息（不进暗存），随后刷新群预览。 */
+    suspend fun deleteGroupMessageHard(messageId: Long) {
+        val m = groups.message(messageId) ?: return
+        groups.deleteMessage(messageId)
+        refreshGroupPreview(m.groupId)
+    }
+
+    /** 撤回：按 syncId 删掉镜像过来的群消息（不进暗存）。 */
+    suspend fun deleteGroupMessageBySyncId(syncId: String) {
+        if (syncId.isBlank()) return
+        val m = groups.messageBySyncId(syncId) ?: return
+        groups.deleteMessage(m.id)
+        refreshGroupPreview(m.groupId)
+    }
+
+    /** 消息删掉后清理它的媒体文件：没有任何消息、群精华或表情再引用时才真正删盘。 */
+    suspend fun cleanupMediaIfUnused(name: String?) {
+        if (name.isNullOrBlank() || name.startsWith("stickers/")) return
+        if (messages.firstUsingMedia(name) != null) return
+        if (groups.firstMessageUsingMedia(name) != null) return
+        if (groups.firstEssenceUsingMedia(name) != null) return
+        File(mediaDir, name).delete()
+    }
+
+    private fun previewFor(kind: String, text: String, durationMs: Int): String = when (kind) {
+        Message.KIND_IMAGE -> "[图片]"
+        Message.KIND_VIDEO -> "[视频] ${(durationMs + 999) / 1000}″"
+        Message.KIND_VOICE -> "[语音] ${(durationMs + 999) / 1000}″"
+        Message.KIND_STICKER -> "[表情]"
+        Message.KIND_FILE -> "[文件] $text"
+        else -> text
+    }
+
+    private suspend fun refreshConversationPreview(conversationId: Long) {
+        val last = messages.allOf(conversationId).lastOrNull()
+        val preview = last?.let { previewFor(it.kind, it.text, it.durationMs) } ?: ""
+        conversations.byId(conversationId)?.let {
+            conversations.update(it.copy(lastText = preview, lastAt = last?.createdAt ?: 0L))
+        }
+    }
+
+    private suspend fun refreshGroupPreview(groupId: Long) {
+        val last = groups.messagesOf(groupId).lastOrNull()
+        groups.byId(groupId)?.let { g ->
+            if (last == null) {
+                groups.update(g.copy(lastText = "", lastAt = 0L))
+            } else {
+                val who = when {
+                    last.senderContactId == null -> "我"
+                    last.senderContactId == GroupMessage.EXTERNAL_SENDER ->
+                        last.senderName.ifBlank { "已离开的成员" }
+                    else -> contacts.byId(last.senderContactId)?.name
+                        ?: last.senderName.ifBlank { "已离开的成员" }
+                }
+                groups.update(g.copy(lastText = "$who：${groupPreview(last.kind, last.text)}", lastAt = last.createdAt))
+            }
+        }
+    }
+
+    /* ------------------------------------------------------------------ 群管理员 */
+
+    fun observeGroupAdminIds(groupId: Long): Flow<List<Long>> = groups.observeAdminIds(groupId)
+
+    suspend fun groupAdminIds(groupId: Long): List<Long> = groups.adminIds(groupId)
+
+    /** 整体覆盖一个群的管理员成员 id 集合（当前世界里的那一份）。 */
+    suspend fun setGroupAdmins(groupId: Long, memberIds: List<Long>) {
+        val ids = memberIds.distinct()
+        db.withTransaction {
+            groups.clearAdmins(groupId)
+            if (ids.isNotEmpty()) groups.insertAdmins(ids.map { GroupAdmin(groupId, it) })
+        }
+    }
+
+    /**
+     * 旧版本建的群没有管理员记录：打开成员世界时补一位默认管理员（当前世界的主人），
+     * 让旧群也能继续管理成员；新建的群由 Vault 在建群时明确写入建群者。
+     */
+    suspend fun ensureLegacyGroupAdmins(ownerMemberId: Long) {
+        allGroups()
+            .filter { !it.isDefault && it.syncKey != Group.DEFAULT_SYNC_KEY }
+            .forEach { g ->
+                if (groups.adminIds(g.id).isEmpty()) {
+                    groups.insertAdmins(listOf(GroupAdmin(g.id, ownerMemberId)))
+                }
+            }
+    }
+
+    /* ------------------------------------------------------------------ 群精华 */
+
+    fun observeGroupEssence(groupId: Long): Flow<List<GroupEssence>> = groups.observeEssence(groupId)
+
+    suspend fun groupEssence(groupId: Long): List<GroupEssence> = groups.essenceOf(groupId)
+
+    suspend fun insertGroupEssence(essence: GroupEssence): Long = groups.insertEssence(essence)
+
+    suspend fun groupEssenceBySyncId(groupId: Long, syncId: String): GroupEssence? =
+        if (syncId.isBlank()) null else groups.essenceBySyncId(groupId, syncId)
+
+    suspend fun groupEssenceById(groupId: Long, essenceId: Long): GroupEssence? = groups.essenceById(groupId, essenceId)
+
+    suspend fun deleteGroupEssence(groupId: Long, essenceId: Long) {
+        val target = groups.essenceById(groupId, essenceId) ?: return
+        groups.deleteEssenceById(essenceId)
+        cleanupEssenceMedia(target.media)
+    }
+
+    suspend fun deleteGroupEssenceBySyncId(groupId: Long, syncId: String) {
+        if (syncId.isBlank()) return
+        val target = groups.essenceBySyncId(groupId, syncId) ?: return
+        groups.deleteEssenceBySyncId(groupId, syncId)
+        cleanupEssenceMedia(target.media)
+    }
+
+    private suspend fun cleanupEssenceMedia(name: String?) {
+        if (name.isNullOrBlank()) return
+        if (groups.firstEssenceUsingMedia(name) != null) return
+        File(mediaDir, name).delete()
+    }
+
+    /** 给群精华复制一份媒体副本到 `media/essence/`，返回相对媒体目录的路径；不移动源文件。 */
+    fun copyEssenceMedia(source: File, ext: String): String {
+        val dir = File(mediaDir, "essence")
+        dir.mkdirs()
+        val name = "${UUID.randomUUID()}.${ext.ifBlank { "bin" }}"
+        val target = File(dir, name)
+        if (!target.exists()) source.copyTo(target, overwrite = true)
+        return "${GroupEssence.ESSENCE_MEDIA_PREFIX}$name"
     }
 
     /**

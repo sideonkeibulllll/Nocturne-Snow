@@ -18,6 +18,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
@@ -86,6 +87,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nocturne.snow.data.Contact
 import com.nocturne.snow.data.Content
 import com.nocturne.snow.data.Group
+import com.nocturne.snow.data.GroupEssence
 import com.nocturne.snow.data.GroupMessage
 import com.nocturne.snow.data.Member
 import com.nocturne.snow.data.MemberStore
@@ -213,6 +215,8 @@ fun GroupChatScreen(
     openPolls: Boolean = false,
     /** 自动打开事项面板后回调，由外层清空待打开状态，避免再次进入时重复打开。 */
     onOpenPollsConsumed: () -> Unit = {},
+    /** 短按群成员头像进入联系人资料。 */
+    onOpenProfile: (Long) -> Unit = {},
 ) {
     val q = LocalQ.current
     val scope = rememberCoroutineScope()
@@ -262,6 +266,18 @@ fun GroupChatScreen(
     var deleteSticker by remember { mutableStateOf<Sticker?>(null) }
     // 搜索跳转过来的短暂高亮：只影响这一条群消息的强调色，不改变其他行为
     var highlightedId by remember(groupId) { mutableStateOf<Long?>(null) }
+    // 长按消息菜单 / 引用 / 转发 / 群精华
+    val showAttribution by vault.showAttribution.collectAsStateWithLifecycle()
+    val adminIds by store.observeGroupAdminIds(groupId).collectAsStateWithLifecycle(initialValue = emptyList())
+    val essences by store.observeGroupEssence(groupId).collectAsStateWithLifecycle(initialValue = emptyList())
+    val essenceSyncIds = remember(essences) { essences.map { it.syncId }.toSet() }
+    val isGroupAdmin = group?.let { g ->
+        if (g.isDefault || g.syncKey == Group.DEFAULT_SYNC_KEY) me.isAdmin else me.id in adminIds
+    } ?: false
+    var essenceOpen by remember(groupId) { mutableStateOf(false) }
+    var actionTarget by remember { mutableStateOf<GroupMessage?>(null) }
+    var quoteTarget by remember { mutableStateOf<String?>(null) }
+    var forwardTarget by remember { mutableStateOf<GroupMessage?>(null) }
 
     val stickers by store.observeStickers().collectAsStateWithLifecycle(initialValue = emptyList())
     val player = remember { VoicePlayer(context, scope) { toast("这条语音放不出来") } }
@@ -349,11 +365,13 @@ fun GroupChatScreen(
                 val isVideo = runCatching {
                     context.contentResolver.getType(uri)?.startsWith("video/") == true
                 }.getOrDefault(false)
+                val quoted = quoteTarget.orEmpty()
                 val ok = if (isVideo) {
-                    vault.sendGroupVideo(groupId, speakerState.value, uri)
+                    vault.sendGroupVideo(groupId, speakerState.value, uri, quoteText = quoted)
                 } else {
-                    vault.sendGroupImage(groupId, speakerState.value, uri)
+                    vault.sendGroupImage(groupId, speakerState.value, uri, quoteText = quoted)
                 }
+                if (ok) quoteTarget = null
                 if (!ok) {
                     toast(if (isVideo) "这个视频没有发出去，点气泡上的「重发」再试一次" else "这张图片没有发出去，点气泡上的「重发」再试一次")
                 }
@@ -369,7 +387,8 @@ fun GroupChatScreen(
                     context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
                 val name = fileNameOf(context, uri)
-                val ok = vault.sendGroupFile(groupId, speakerState.value, uri, name)
+                val ok = vault.sendGroupFile(groupId, speakerState.value, uri, name, quoteText = quoteTarget.orEmpty())
+                if (ok) quoteTarget = null
                 if (!ok) toast("这个文件没有发出去，点气泡上的重发再试一次")
             }
         }
@@ -390,8 +409,10 @@ fun GroupChatScreen(
             return
         }
         val asContact = speakerState.value
+        val quoted = quoteTarget.orEmpty()
         scope.launch {
-            val result = vault.sendGroup(groupId, asContact, Content.Sticker(builtinId = builtinId, file = file))
+            val result = vault.sendGroup(groupId, asContact, Content.Sticker(builtinId = builtinId, file = file), quoteText = quoted)
+            if (result.isSuccess) quoteTarget = null
             if (result.isFailure) toast("表情没有发出去，再试一次")
         }
     }
@@ -400,10 +421,12 @@ fun GroupChatScreen(
         val toSend = input.text.trim()
         if (toSend.isEmpty()) return
         val asContact = speakerState.value
+        val quoted = quoteTarget.orEmpty()
         input = TextFieldValue("")
         lastCursor = 0
+        quoteTarget = null
         scope.launch {
-            val result = vault.sendGroup(groupId, asContact, Content.Text(toSend))
+            val result = vault.sendGroup(groupId, asContact, Content.Text(toSend), quoteText = quoted)
             if (result.isFailure) {
                 input = TextFieldValue(toSend, selection = TextRange(toSend.length))
                 lastCursor = toSend.length
@@ -494,8 +517,10 @@ fun GroupChatScreen(
             return
         }
         val asContact = speakerState.value
+        val quoted = quoteTarget.orEmpty()
         scope.launch {
-            val sent = vault.sendGroup(groupId, asContact, Content.Voice(result.file, result.durationMs))
+            val sent = vault.sendGroup(groupId, asContact, Content.Voice(result.file, result.durationMs), quoteText = quoted)
+            if (sent.isSuccess) quoteTarget = null
             if (sent.isFailure) toast("这段语音没有发出去")
         }
     }
@@ -598,6 +623,8 @@ fun GroupChatScreen(
                     }
                 }
                 if (!readOnly) {
+                    // 群精华入口：与群投票图标并排
+                    QIconButton(QIcons.star, { essenceOpen = true }, contentDescription = "群精华")
                     // 群事项投票入口：有未定案投票时在图标右上角显示真实数量
                     Box {
                         QIconButton(QIcons.poll, { pollsOpen = true }, contentDescription = "群事项投票")
@@ -653,6 +680,9 @@ fun GroupChatScreen(
                                 stickerTick = stickers,
                                 highlighted = message.id == highlightedId,
                                 canRetry = !readOnly,
+                                showAttribution = showAttribution,
+                                onLongPress = { if (!readOnly) actionTarget = message },
+                                onOpenProfile = senderContact?.let { c -> { onOpenProfile(c.id) } },
                                 onRetry = {
                                     scope.launch {
                                         val ok = when (message.kind) {
@@ -717,6 +747,9 @@ fun GroupChatScreen(
                         )
                         Text("查看", style = QType.small, color = q.primary)
                     }
+                }
+                quoteTarget?.let { quoted ->
+                    QuoteBar(text = quoted, onCancel = { quoteTarget = null })
                 }
                 AnimatedVisibility(visible = speaker != null) {
                     Row(
@@ -985,6 +1018,80 @@ fun GroupChatScreen(
                 onDismiss = { pollsOpen = false },
             )
         }
+
+        // 群精华展示页（全屏盖在群聊上）
+        if (essenceOpen && !readOnly) {
+            GroupEssencePage(
+                groupName = group?.name ?: "",
+                store = store,
+                essences = essences,
+                isAdmin = isGroupAdmin,
+                onBack = { essenceOpen = false },
+                onRemove = { essence ->
+                    scope.launch {
+                        val ok = vault.removeGroupEssence(groupId, essence.id)
+                        toast(if (ok) "已移出精华" else "移出失败：只有群管理员可以操作")
+                    }
+                },
+            )
+        }
+
+        /* ---------------- 长按消息菜单 ---------------- */
+        actionTarget?.let { target ->
+        val canEssence = !readOnly && isGroupAdmin && target.status == Message.STATUS_SENT &&
+            target.syncId !in essenceSyncIds
+        MessageActionSheet(
+            preview = messagePreviewText(target.kind, target.text, target.durationMs),
+            canCopy = target.kind == Message.KIND_TEXT,
+            canRecall = !readOnly && canRecallNow(target.fromMe, target.actorMemberId, me.id, target.createdAt),
+            canEssence = canEssence,
+            onCopy = {
+                copyTextToClipboard(context, target.text)
+                actionTarget = null
+                toast("已复制")
+            },
+            onQuote = {
+                quoteTarget = quoteOfGroup(target)
+                actionTarget = null
+            },
+            onForward = {
+                forwardTarget = target
+                actionTarget = null
+            },
+            onEssence = {
+                actionTarget = null
+                scope.launch {
+                    val ok = vault.addGroupEssence(groupId, target.id)
+                    toast(if (ok) "已加入群精华" else "没能加精华：只有群管理员可以操作")
+                }
+            },
+            onRecall = {
+                actionTarget = null
+                scope.launch {
+                    val ok = vault.recallGroupMessage(target.id)
+                    toast(if (ok) "已撤回" else "撤不回了：只能撤回自己账号 5 分钟内发出的消息")
+                }
+            },
+            onDismiss = { actionTarget = null },
+        )
+    }
+
+    forwardTarget?.let { target ->
+        ForwardPickSheet(
+            vault = vault,
+            member = me,
+            store = store,
+            excludeGroupId = groupId,
+            onDismiss = { forwardTarget = null },
+            onPick = { toGroup, id, name ->
+                forwardTarget = null
+                scope.launch {
+                    val ok = vault.forwardGroupMessage(target.id, toGroup, id)
+                    toast(if (ok) "已转发给「$name」" else "转发失败，再试一次")
+                }
+            },
+        )
+        }
     }
 
     /* ---------------- 发言人选择 ---------------- */
@@ -1029,6 +1136,8 @@ fun GroupChatScreen(
                 members = members,
                 contacts = contacts,
                 departedIds = departedIds,
+                adminIds = adminIds,
+                isGroupAdmin = isGroupAdmin,
                 onDismiss = { manage = false },
                 onClear = {
                     manage = false
@@ -1161,6 +1270,8 @@ private fun GroupManageSheet(
     members: List<Contact>,
     contacts: List<Contact>,
     departedIds: Set<Long>,
+    adminIds: List<Long>,
+    isGroupAdmin: Boolean,
     onDismiss: () -> Unit,
     onClear: () -> Unit,
     onDelete: () -> Unit,
@@ -1173,6 +1284,24 @@ private fun GroupManageSheet(
     val memberIds = remember(members) { members.map { it.id }.toSet() }
     val candidates = contacts.filter { it.id !in memberIds }
     val isDefault = group.isDefault || group.syncKey == Group.DEFAULT_SYNC_KEY
+    // 全员群的管理员沿用应用管理员；普通群看 group_admins 表里与当前世界同步过来的成员 id
+    val adminSet: Set<Long> = if (isDefault) {
+        remember(vaultMembers) { vaultMembers.filter { it.isAdmin }.map { it.id }.toSet() }
+    } else {
+        remember(adminIds) { adminIds.toSet() }
+    }
+    // 可以担任群管理员的同住成员：自己 + 群内还健在的成员联系人（普通联系人不能当管理员）
+    val roleRows = remember(me.id, members, departedIds, vaultMembers) {
+        val rows = mutableListOf<GroupRoleRow>()
+        rows += GroupRoleRow(me.id, me.name, me.tint, me.avatar)
+        members.forEach { c ->
+            val mid = c.memberId ?: return@forEach
+            if (c.id in departedIds) return@forEach
+            if (vaultMembers.none { it.id == mid }) return@forEach
+            rows += GroupRoleRow(mid, c.name, c.tint, c.avatar)
+        }
+        rows
+    }
 
     QSheet(
         onDismiss = onDismiss,
@@ -1207,12 +1336,6 @@ private fun GroupManageSheet(
             vault.launch { runCatching { vault.updateGroupSynced(group.copy(tint = id)) } }
         }
         Label("群成员 · ${members.size + 1} 人")
-        if (isDefault) {
-            InfoBanner(
-                "全员群包含所有成员，不能删除或手动移出成员",
-                Modifier.fillMaxWidth().padding(vertical = 6.dp),
-            )
-        }
         // 群成员数包含自己：最上方固定一行当前成员，无移除按钮
         Row(
             Modifier.fillMaxWidth().heightIn(min = 48.dp),
@@ -1232,12 +1355,16 @@ private fun GroupManageSheet(
                 QTag("AI")
                 Spacer(Modifier.width(6.dp))
             }
+            QTag(if (me.id in adminSet) "管理员" else "普通成员", color = if (me.id in adminSet) q.primary else q.inkSoft)
+            Spacer(Modifier.width(6.dp))
             QTag("我")
         }
         if (members.isEmpty()) {
             Text("群里暂时没有其他成员。", style = QType.small, color = q.inkFaint)
         }
         members.forEach { contact ->
+            val departed = contact.id in departedIds
+            val roleAdmin = contact.memberId != null && contact.memberId in adminSet
             Row(
                 Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1256,14 +1383,25 @@ private fun GroupManageSheet(
                     QTag("AI")
                     Spacer(Modifier.width(6.dp))
                 }
-                if (contact.id in departedIds) {
+                if (departed) {
                     QTag("已离开", color = q.inkFaint)
                     Spacer(Modifier.width(6.dp))
+                } else {
+                    QTag(if (roleAdmin) "管理员" else "普通成员", color = if (roleAdmin) q.primary else q.inkSoft)
+                    Spacer(Modifier.width(6.dp))
                 }
-                if (!isDefault) {
+                // 仅群管理员可以移出成员
+                if (!isDefault && isGroupAdmin && !departed) {
                     QIconButton(
                         QIcons.close,
-                        { vault.launch { vault.removeGroupMemberSynced(group.id, contact.id) } },
+                        {
+                            vault.launch {
+                                val ok = runCatching { vault.removeGroupMemberSynced(group.id, contact.id) }.getOrDefault(false)
+                                withContext(Dispatchers.Main) {
+                                    if (!ok) toast("移出失败：只有群管理员可以移出成员")
+                                }
+                            }
+                        },
                         contentDescription = "把${contact.name}移出群聊",
                         size = 36.dp,
                         iconSize = 16.dp,
@@ -1304,6 +1442,63 @@ private fun GroupManageSheet(
                 }
             }
         }
+        Label("群权限")
+        if (isDefault) {
+            Text(
+                "全员群的管理员沿用应用管理员，在设置页「账号安全」里调整。",
+                style = QType.small,
+                color = q.inkFaint,
+                modifier = Modifier.padding(vertical = 6.dp),
+            )
+        } else if (isGroupAdmin) {
+            Text(
+                "你是群管理员，可以开关管理员身份；至少要保留一位管理员。",
+                style = QType.small,
+                color = q.inkFaint,
+                modifier = Modifier.padding(top = 2.dp, bottom = 4.dp),
+            )
+            roleRows.forEach { row ->
+                val admin = row.memberId in adminSet
+                SwitchRow(
+                    title = row.name + if (row.memberId == me.id) "（我）" else "",
+                    desc = if (admin) "管理员" else "普通成员",
+                    checked = admin,
+                ) { next ->
+                    vault.launch {
+                        val ok = runCatching { vault.setGroupAdminSynced(group.id, row.memberId, next) }.getOrDefault(false)
+                        withContext(Dispatchers.Main) {
+                            if (!ok) toast(if (next) "只有群管理员可以任命管理员" else "至少要保留一位群管理员")
+                        }
+                    }
+                }
+            }
+        } else {
+            Text(
+                "只有群管理员可以移出成员、任命或取消管理员。",
+                style = QType.small,
+                color = q.inkFaint,
+                modifier = Modifier.padding(top = 2.dp, bottom = 6.dp),
+            )
+            roleRows.forEach { row ->
+                val admin = row.memberId in adminSet
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Avatar(row.name, row.tint, 28.dp, avatar = row.avatar)
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        row.name + if (row.memberId == me.id) "（我）" else "",
+                        style = QType.sub,
+                        color = q.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    QTag(if (admin) "管理员" else "普通成员", color = if (admin) q.primary else q.inkSoft)
+                }
+            }
+        }
         Spacer(Modifier.height(20.dp))
         QButton("清空聊天记录", onClear, variant = BtnVariant.Tonal, modifier = Modifier.fillMaxWidth())
         if (!isDefault) {
@@ -1313,6 +1508,13 @@ private fun GroupManageSheet(
         Spacer(Modifier.height(16.dp))
     }
 }
+
+private data class GroupRoleRow(
+    val memberId: Long,
+    val name: String,
+    val tint: String,
+    val avatar: String,
+)
 
 /* ----------------------------------------------------------------------------
  * 群聊气泡
@@ -1325,6 +1527,7 @@ private fun GroupMessage.senderKey(): String? = when {
     else -> "c:$senderContactId"
 }
 
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun GroupBubble(
     message: GroupMessage,
@@ -1335,6 +1538,9 @@ private fun GroupBubble(
     stickerTick: Any? = null,
     highlighted: Boolean = false,
     canRetry: Boolean = true,
+    showAttribution: Boolean = false,
+    onLongPress: (() -> Unit)? = null,
+    onOpenProfile: (() -> Unit)? = null,
     onRetry: () -> Unit,
     onOpenImage: (File) -> Unit,
     onPlayError: () -> Unit,
@@ -1382,11 +1588,20 @@ private fun GroupBubble(
     ) {
         if (!fromMe) {
             if (showHeader) {
+                // 短按头像进联系人资料，长按头像 @ 对方
+                val avatarGesture = if (onOpenProfile != null || onMention != null) {
+                    Modifier.combinedClickable(
+                        onClick = { onOpenProfile?.invoke() },
+                        onLongClick = { onMention?.invoke(name) },
+                    )
+                } else {
+                    Modifier
+                }
                 Avatar(
                     name,
                     tint,
                     32.dp,
-                    modifier = if (onMention != null) Modifier.mentionLongPress { onMention(name) } else Modifier,
+                    modifier = avatarGesture,
                     avatar = avatar,
                 )
             } else {
@@ -1411,6 +1626,27 @@ private fun GroupBubble(
             } else if (!fromMe && message.mentionMe) {
                 QTag("@你", modifier = Modifier.padding(start = 4.dp, bottom = 3.dp))
             }
+            if (message.quoteText.isNotBlank()) {
+                Row(
+                    Modifier
+                        .widthIn(max = 272.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(q.surfaceHigh)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(Modifier.width(2.dp).height(16.dp).clip(CircleShape).background(q.primary))
+                    Text(
+                        message.quoteText,
+                        style = QType.small,
+                        color = q.inkSoft,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+            }
             Column(
                 Modifier
                     .widthIn(max = 272.dp)
@@ -1427,7 +1663,7 @@ private fun GroupBubble(
                     ),
             ) {
                 when (message.kind) {
-                    Message.KIND_IMAGE -> GroupImageBody(message, store, fromMe, canRetry, onRetry, onOpenImage)
+                    Message.KIND_IMAGE -> GroupImageBody(message, store, fromMe, canRetry, onRetry, onOpenImage, onLongPress)
                     Message.KIND_VIDEO -> VideoBubble(
                         media = message.media,
                         durationMs = message.durationMs,
@@ -1437,8 +1673,9 @@ private fun GroupBubble(
                         canRetry = canRetry,
                         onRetry = onRetry,
                         onOpen = onOpenVideo,
+                        onLongPress = onLongPress,
                     )
-                    Message.KIND_VOICE -> GroupVoiceBody(message, store, player, onPlayError)
+                    Message.KIND_VOICE -> GroupVoiceBody(message, store, player, onPlayError, onLongPress)
                     Message.KIND_FILE -> FileBubble(
                         fileName = message.text,
                         media = message.media,
@@ -1447,21 +1684,43 @@ private fun GroupBubble(
                         store = store,
                         canRetry = canRetry,
                         onRetry = onRetry,
+                        onLongPress = onLongPress,
                     )
-                    Message.KIND_STICKER -> StickerBubbleArt(
-                        text = message.text,
-                        media = message.media,
-                        store = store,
-                        tick = stickerTick,
-                    )
+                    Message.KIND_STICKER -> Box(
+                        Modifier.then(
+                            if (onLongPress != null) {
+                                Modifier.combinedClickable(onClick = {}, onLongClick = onLongPress)
+                            } else {
+                                Modifier
+                            },
+                        ),
+                    ) {
+                        StickerBubbleArt(
+                            text = message.text,
+                            media = message.media,
+                            store = store,
+                            tick = stickerTick,
+                        )
+                    }
                     else -> {
                         val mentionColor = if (fromMe) q.onPrimary else q.primary
-                        Text(
-                            mentionAnnotated(message.text, mentionNames, mentionColor),
-                            style = QType.body,
-                            color = textColor,
-                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
-                        )
+                        Box(
+                            Modifier
+                                .then(
+                                    if (onLongPress != null) {
+                                        Modifier.combinedClickable(onClick = {}, onLongClick = onLongPress)
+                                    } else {
+                                        Modifier
+                                    },
+                                )
+                                .padding(horizontal = 13.dp, vertical = 10.dp),
+                        ) {
+                            Text(
+                                mentionAnnotated(message.text, mentionNames, mentionColor),
+                                style = QType.body,
+                                color = textColor,
+                            )
+                        }
                     }
                 }
             }
@@ -1483,10 +1742,14 @@ private fun GroupBubble(
                     }
                 }
             }
+            if (showAttribution && message.actorName.isNotBlank()) {
+                AttributionLine(message.actorName)
+            }
         }
     }
 }
 
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun GroupImageBody(
     message: GroupMessage,
@@ -1495,6 +1758,7 @@ private fun GroupImageBody(
     canRetry: Boolean,
     onRetry: () -> Unit,
     onOpenImage: (File) -> Unit,
+    onLongPress: (() -> Unit)? = null,
 ) {
     val q = LocalQ.current
     val file = message.media?.let { store.mediaFile(it) }
@@ -1510,11 +1774,25 @@ private fun GroupImageBody(
             contentScale = ContentScale.Crop,
             modifier = Modifier
                 .size(width.dp, height.dp)
-                .clickable { file?.let(onOpenImage) },
+                .then(
+                    if (onLongPress != null) {
+                        Modifier.combinedClickable(onClick = { file?.let(onOpenImage) }, onLongClick = onLongPress)
+                    } else {
+                        Modifier.clickable { file?.let(onOpenImage) }
+                    },
+                ),
         )
     } else {
         Box(
-            Modifier.size(200.dp, 140.dp),
+            Modifier
+                .size(200.dp, 140.dp)
+                .then(
+                    if (onLongPress != null) {
+                        Modifier.combinedClickable(onClick = {}, onLongClick = onLongPress)
+                    } else {
+                        Modifier
+                    },
+                ),
             contentAlignment = Alignment.Center,
         ) {
             when (message.status) {
@@ -1550,6 +1828,7 @@ private fun GroupVoiceBody(
     store: MemberStore,
     player: VoicePlayer,
     onPlayError: () -> Unit,
+    onLongPress: (() -> Unit)? = null,
 ) {
     VoiceContent(
         messageId = message.id,
@@ -1559,5 +1838,6 @@ private fun GroupVoiceBody(
         player = player,
         fromMe = message.fromMe,
         onPlayError = onPlayError,
+        onLongPress = onLongPress,
     )
 }

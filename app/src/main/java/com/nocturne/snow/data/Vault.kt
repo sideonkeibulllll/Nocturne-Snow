@@ -134,6 +134,15 @@ class Vault(context: Context) {
         _notifyAiMessage.value = enabled
     }
 
+    private val _showAttribution = MutableStateFlow(prefs.getBoolean(KEY_SHOW_ATTRIBUTION, false))
+    /** 是否在消息下方显示「代发归属」小字；默认关闭，归属记录本身始终秘密保存。 */
+    val showAttribution: StateFlow<Boolean> = _showAttribution
+
+    fun setShowAttribution(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SHOW_ATTRIBUTION, enabled).apply()
+        _showAttribution.value = enabled
+    }
+
     /** 系统通知权限是否已经请求过（拒绝后不反复弹）。 */
     fun shouldRequestNotificationPermission(): Boolean =
         !NotificationHelper.hasPermission(app) && !prefs.getBoolean(KEY_NOTIFY_PERM_ASKED, false)
@@ -261,6 +270,8 @@ class Vault(context: Context) {
             memberName = member.name,
         )
         cache[member.id] = store
+        // 旧版本建的群没有管理员记录：补一位当前世界的主人当默认管理员，不影响新群
+        scope.launch { runCatching { store.ensureLegacyGroupAdmins(member.id) } }
         while (cache.size > 3) {
             val victim = cache.entries.firstOrNull { it.key != _active.value?.id } ?: break
             cache.remove(victim.key)
@@ -916,6 +927,19 @@ class Vault(context: Context) {
             val targetStore = open(target)
             targetStore.keepAllTexts(target.name)
         }.onFailure { Log.w(TAG, "keep texts of member $id failed", it) }
+        // 被请离的成员不再担任任何群的群管理员；某个群只剩 TA 一位管理员时，交给该世界的主人
+        for (m in others) {
+            runCatching {
+                val s = open(m)
+                s.allGroups().forEach { g ->
+                    if (g.isDefault || g.syncKey == Group.DEFAULT_SYNC_KEY) return@forEach
+                    val admins = s.groupAdminIds(g.id)
+                    if (id in admins) {
+                        s.setGroupAdmins(g.id, (admins - id).ifEmpty { listOf(m.id) })
+                    }
+                }
+            }.onFailure { Log.w(TAG, "cleanup group admins of member $id in world ${m.id} failed", it) }
+        }
         synchronized(cache) { cache.remove(id)?.let { runCatching { it.close() } } }
         memberDao.delete(id)
         app.deleteDatabase(dbName(id))
@@ -1046,13 +1070,25 @@ class Vault(context: Context) {
         isDepartedConversation(store, conversationId)
     }
 
-    suspend fun send(conversationId: Long, speakAs: Long?, content: Content): Result<Message> =
+    /** 跨成员世界对账用的消息稳定标识（32 位小写十六进制）。 */
+    private fun newSyncId(): String = UUID.randomUUID().toString().replace("-", "")
+
+    /** 代发归属：以别人身份说话时，记下此刻醒着的真实账号；本人身份发的返回 null。 */
+    private fun actorFor(speakAs: Long?): Member? = if (speakAs == null) null else _active.value
+
+    suspend fun send(
+        conversationId: Long,
+        speakAs: Long?,
+        content: Content,
+        quoteText: String = "",
+    ): Result<Message> =
         withContext(Dispatchers.IO) {
             val store = _store.value ?: return@withContext Result.failure(IllegalStateException("没有醒着的成员"))
             runCatching {
                 val now = System.currentTimeMillis()
                 val departed = isDepartedConversation(store, conversationId)
                 val mentions = if (content is Content.Text) privateMentions(store, conversationId, content.text) else ""
+                val actor = actorFor(speakAs)
                 val message = store.insert(
                     conversationId = conversationId,
                     senderContactId = speakAs,
@@ -1060,7 +1096,11 @@ class Vault(context: Context) {
                     createdAt = now,
                     unread = false,
                     status = if (departed) Message.STATUS_FAILED else Message.STATUS_SENT,
+                    quoteText = quoteText,
                     mentions = mentions,
+                    syncId = newSyncId(),
+                    actorName = actor?.name.orEmpty(),
+                    actorMemberId = actor?.id,
                 )
                 if (departed) throw ContactGoneException()
                 mirror(store, message)
@@ -1077,11 +1117,27 @@ class Vault(context: Context) {
      * 对方成员已被请离时只留下失败消息，不镜像、不成功返回。
      * @return true 表示图片已成功发出。
      */
-    suspend fun sendImage(conversationId: Long, speakAs: Long?, uri: Uri): Boolean =
+    suspend fun sendImage(
+        conversationId: Long,
+        speakAs: Long?,
+        uri: Uri,
+        quoteText: String = "",
+    ): Boolean =
         withContext(Dispatchers.IO) {
             val store = _store.value ?: return@withContext false
             val now = System.currentTimeMillis()
-            val pending = store.insertPending(conversationId, speakAs, Message.KIND_IMAGE, uri.toString(), now)
+            val actor = actorFor(speakAs)
+            val pending = store.insertPending(
+                conversationId,
+                speakAs,
+                Message.KIND_IMAGE,
+                uri.toString(),
+                now,
+                quoteText = quoteText,
+                syncId = newSyncId(),
+                actorName = actor?.name.orEmpty(),
+                actorMemberId = actor?.id,
+            )
             finishImage(store, pending)
         }
 
@@ -1117,11 +1173,27 @@ class Vault(context: Context) {
      * 读出时长并补全镜像；失败留下可重发的失败消息。对方已被请离时只留下失败消息。
      * @return true 表示视频已成功发出。
      */
-    suspend fun sendVideo(conversationId: Long, speakAs: Long?, uri: Uri): Boolean =
+    suspend fun sendVideo(
+        conversationId: Long,
+        speakAs: Long?,
+        uri: Uri,
+        quoteText: String = "",
+    ): Boolean =
         withContext(Dispatchers.IO) {
             val store = _store.value ?: return@withContext false
             val now = System.currentTimeMillis()
-            val pending = store.insertPending(conversationId, speakAs, Message.KIND_VIDEO, uri.toString(), now)
+            val actor = actorFor(speakAs)
+            val pending = store.insertPending(
+                conversationId,
+                speakAs,
+                Message.KIND_VIDEO,
+                uri.toString(),
+                now,
+                quoteText = quoteText,
+                syncId = newSyncId(),
+                actorName = actor?.name.orEmpty(),
+                actorMemberId = actor?.id,
+            )
             finishVideo(store, pending)
         }
 
@@ -1164,12 +1236,29 @@ class Vault(context: Context) {
      * 对方成员已被请离时只留下失败消息，不镜像、不成功返回。
      * @return true 表示文件已成功发出。
      */
-    suspend fun sendFile(conversationId: Long, speakAs: Long?, uri: Uri, displayName: String): Boolean =
+    suspend fun sendFile(
+        conversationId: Long,
+        speakAs: Long?,
+        uri: Uri,
+        displayName: String,
+        quoteText: String = "",
+    ): Boolean =
         withContext(Dispatchers.IO) {
             val store = _store.value ?: return@withContext false
             val now = System.currentTimeMillis()
             val name = cleanFileName(displayName)
-            val pending = store.insertFilePending(conversationId, speakAs, name, uri.toString(), now)
+            val actor = actorFor(speakAs)
+            val pending = store.insertFilePending(
+                conversationId,
+                speakAs,
+                name,
+                uri.toString(),
+                now,
+                quoteText = quoteText,
+                syncId = newSyncId(),
+                actorName = actor?.name.orEmpty(),
+                actorMemberId = actor?.id,
+            )
             finishFile(store, pending)
         }
 
@@ -1248,11 +1337,17 @@ class Vault(context: Context) {
     /* ------------------------------------------------------------------ 群聊发送与跨成员镜像 */
 
     /** 发送一条群消息：写入当前成员世界后，镜像到群内其他同住成员参与者的世界。 */
-    suspend fun sendGroup(groupId: Long, speakAs: Long?, content: Content): Result<GroupMessage> =
+    suspend fun sendGroup(
+        groupId: Long,
+        speakAs: Long?,
+        content: Content,
+        quoteText: String = "",
+    ): Result<GroupMessage> =
         withContext(Dispatchers.IO) {
             val store = _store.value ?: return@withContext Result.failure(IllegalStateException("没有醒着的成员"))
             runCatching {
                 val plan = computeGroupMentionPlan(store, groupId, speakAs, content)
+                val actor = actorFor(speakAs)
                 val message = store.insertGroupMessage(
                     groupId = groupId,
                     senderContactId = speakAs,
@@ -1262,6 +1357,10 @@ class Vault(context: Context) {
                     mentionMe = plan.flags.mentionMe,
                     mentionRead = plan.flags.mentionRead,
                     mentionName = plan.flags.mentionName,
+                    quoteText = quoteText,
+                    syncId = newSyncId(),
+                    actorName = actor?.name.orEmpty(),
+                    actorMemberId = actor?.id,
                 )
                 runCatching { mirrorGroupMessage(store, groupId, message) }
                     .onFailure { Log.w(TAG, "mirror group message failed", it) }
@@ -1332,15 +1431,25 @@ class Vault(context: Context) {
         }.getOrNull()
     }
 
-    suspend fun sendGroupImage(groupId: Long, speakAs: Long?, uri: Uri): Boolean =
+    suspend fun sendGroupImage(
+        groupId: Long,
+        speakAs: Long?,
+        uri: Uri,
+        quoteText: String = "",
+    ): Boolean =
         withContext(Dispatchers.IO) {
             val store = _store.value ?: return@withContext false
+            val actor = actorFor(speakAs)
             val pending = store.insertGroupPending(
                 groupId,
                 speakAs,
                 Message.KIND_IMAGE,
                 uri.toString(),
                 System.currentTimeMillis(),
+                quoteText = quoteText,
+                syncId = newSyncId(),
+                actorName = actor?.name.orEmpty(),
+                actorMemberId = actor?.id,
             )
             finishGroupImage(store, pending)
         }
@@ -1371,15 +1480,25 @@ class Vault(context: Context) {
     }
 
     /** 群聊发送视频：占位 → 原样复制落盘并读时长 → finalizeGroup → 跨成员镜像，并触发群 AI 钩子。 */
-    suspend fun sendGroupVideo(groupId: Long, speakAs: Long?, uri: Uri): Boolean =
+    suspend fun sendGroupVideo(
+        groupId: Long,
+        speakAs: Long?,
+        uri: Uri,
+        quoteText: String = "",
+    ): Boolean =
         withContext(Dispatchers.IO) {
             val store = _store.value ?: return@withContext false
+            val actor = actorFor(speakAs)
             val pending = store.insertGroupPending(
                 groupId,
                 speakAs,
                 Message.KIND_VIDEO,
                 uri.toString(),
                 System.currentTimeMillis(),
+                quoteText = quoteText,
+                syncId = newSyncId(),
+                actorName = actor?.name.orEmpty(),
+                actorMemberId = actor?.id,
             )
             finishGroupVideo(store, pending)
         }
@@ -1417,16 +1536,27 @@ class Vault(context: Context) {
     }
 
     /** 群聊发送任意文件：占位 → 流式复制落盘 → finalizeGroup → 跨成员镜像，并触发群 AI 钩子。 */
-    suspend fun sendGroupFile(groupId: Long, speakAs: Long?, uri: Uri, displayName: String): Boolean =
+    suspend fun sendGroupFile(
+        groupId: Long,
+        speakAs: Long?,
+        uri: Uri,
+        displayName: String,
+        quoteText: String = "",
+    ): Boolean =
         withContext(Dispatchers.IO) {
             val store = _store.value ?: return@withContext false
             val name = cleanFileName(displayName)
+            val actor = actorFor(speakAs)
             val pending = store.insertGroupFilePending(
                 groupId,
                 speakAs,
                 name,
                 uri.toString(),
                 System.currentTimeMillis(),
+                quoteText = quoteText,
+                syncId = newSyncId(),
+                actorName = actor?.name.orEmpty(),
+                actorMemberId = actor?.id,
             )
             finishGroupFile(store, pending)
         }
@@ -1481,6 +1611,8 @@ class Vault(context: Context) {
                 syncKey = MemberStore.newGroupSyncKey(),
                 createdAt = System.currentTimeMillis(),
             )
+            // 建群者默认是群管理员；之后镜像到各成员世界时管理员集合跟着 syncKey 同步
+            store.setGroupAdmins(id, listOf(owner.id))
             val group = store.group(id) ?: return@withContext id
             val participants = groupParticipants(store, group)
             val allMembers = memberDao.all().associateBy { it.id }
@@ -1536,10 +1668,17 @@ class Vault(context: Context) {
             val owner = _active.value ?: memberDao.byId(store.memberId) ?: return@withContext false
             val group = store.group(groupId) ?: return@withContext false
             if (group.isDefault || group.syncKey == Group.DEFAULT_SYNC_KEY) return@withContext false
+            // 仅群管理员可以移出群成员
+            if (!isGroupAdmin(store, group, owner.id)) return@withContext false
             val contact = store.contact(contactId)
             val participantsBefore = groupParticipants(store, group)
             store.removeGroupMember(groupId, contactId)
             val removedMemberId = contact?.memberId
+            // 被移出的人不再保留群管理员身份
+            if (removedMemberId != null) {
+                val admins = store.groupAdminIds(groupId).filter { it != removedMemberId }
+                store.setGroupAdmins(groupId, admins)
+            }
             if (removedMemberId == null || removedMemberId == owner.id) return@withContext true
             val allMembers = memberDao.all().associateBy { it.id }
             // C 自己的世界：这个群对 TA 不再存在，连同镜像群媒体一并删除
@@ -1549,21 +1688,75 @@ class Vault(context: Context) {
                     val mirror = cStore.groupBySyncKey(group.syncKey)
                     if (mirror != null) {
                         val media = cStore.groupMediaOf(mirror.id)
+                        val essenceMedia = cStore.groupEssence(mirror.id).mapNotNull { it.media }
                         cStore.deleteGroup(mirror.id)
-                        cStore.deleteMedia(media)
+                        cStore.deleteMedia(media + essenceMedia)
                     }
                 }.onFailure { Log.w(TAG, "delete mirror group in member ${c.id} failed", it) }
             }
-            // 其他成员参与者：把 C 的联系人从镜像群移出
+            // 其他成员参与者：把 C 的联系人从镜像群移出，并同步剩下的管理员集合
+            val admins = store.groupAdminIds(groupId)
             for (mid in participantsBefore) {
                 if (mid == owner.id || mid == removedMemberId) continue
                 val t = allMembers[mid] ?: continue
                 runCatching {
                     val tStore = open(t)
                     val mirror = tStore.groupBySyncKey(group.syncKey) ?: return@runCatching
-                    val cContact = tStore.contactByMemberId(removedMemberId) ?: return@runCatching
-                    tStore.removeGroupMember(mirror.id, cContact.id)
+                    val cContact = tStore.contactByMemberId(removedMemberId)
+                    if (cContact != null) tStore.removeGroupMember(mirror.id, cContact.id)
+                    tStore.setGroupAdmins(mirror.id, admins)
                 }.onFailure { Log.w(TAG, "remove member $removedMemberId from world ${t.id} group failed", it) }
+            }
+            true
+        }
+
+    /** 某个群在当前醒着的成员眼里是不是「群管理员」：全员群沿用应用管理员，其余看群管理员表。 */
+    internal suspend fun isGroupAdmin(store: MemberStore, group: Group, memberId: Long): Boolean {
+        if (group.isDefault || group.syncKey == Group.DEFAULT_SYNC_KEY) {
+            return memberDao.byId(memberId)?.isAdmin == true
+        }
+        return memberId in store.groupAdminIds(group.id)
+    }
+
+    /** 供界面查询：当前醒着的成员是否是某个群的管理员。 */
+    suspend fun isGroupAdmin(groupId: Long, memberId: Long): Boolean = withContext(Dispatchers.IO) {
+        val store = _store.value ?: return@withContext false
+        val group = store.group(groupId) ?: return@withContext false
+        isGroupAdmin(store, group, memberId)
+    }
+
+    /**
+     * 任命 / 取消群管理员：只有群管理员能操作，目标必须是群内的同住成员；
+     * 至少要留一位群管理员；变更同步到群内所有参与者的镜像群。全员群沿用应用管理员，不能单独调整。
+     */
+    suspend fun setGroupAdminSynced(groupId: Long, targetMemberId: Long, admin: Boolean): Boolean =
+        withContext(Dispatchers.IO) {
+            val store = _store.value ?: return@withContext false
+            val owner = _active.value ?: memberDao.byId(store.memberId) ?: return@withContext false
+            val group = store.group(groupId) ?: return@withContext false
+            if (group.isDefault || group.syncKey == Group.DEFAULT_SYNC_KEY) return@withContext false
+            if (!isGroupAdmin(store, group, owner.id)) return@withContext false
+            // 目标必须是群里的同住成员：要么是这个世界的主人，要么是群内某位成员联系人
+            val targetInGroup = targetMemberId == store.memberId ||
+                store.groupMemberIds(groupId)
+                    .mapNotNull { store.contact(it)?.memberId }
+                    .contains(targetMemberId)
+            if (!targetInGroup) return@withContext false
+            val next = store.groupAdminIds(groupId).toMutableSet()
+            if (admin) next += targetMemberId else next -= targetMemberId
+            if (next.isEmpty()) return@withContext false
+            store.setGroupAdmins(groupId, next.toList())
+            // 同步到所有参与者的镜像群
+            val participants = groupParticipants(store, group)
+            val allMembers = memberDao.all().associateBy { it.id }
+            for (mid in participants) {
+                if (mid == owner.id) continue
+                val t = allMembers[mid] ?: continue
+                runCatching {
+                    val tStore = open(t)
+                    val mirror = tStore.groupBySyncKey(group.syncKey) ?: return@runCatching
+                    tStore.setGroupAdmins(mirror.id, next.toList())
+                }.onFailure { Log.w(TAG, "sync group admins of ${group.id} to world ${t.id} failed", it) }
             }
             true
         }
@@ -1625,8 +1818,9 @@ class Vault(context: Context) {
             if (group.isDefault || group.syncKey == Group.DEFAULT_SYNC_KEY) return@withContext false
             val participants = groupParticipants(store, group)
             val media = store.groupMediaOf(groupId)
+            val essenceMedia = store.groupEssence(groupId).mapNotNull { it.media }
             store.deleteGroup(groupId)
-            store.deleteMedia(media)
+            store.deleteMedia(media + essenceMedia)
             val allMembers = memberDao.all().associateBy { it.id }
             for (mid in participants) {
                 if (mid == owner.id) continue
@@ -1635,13 +1829,256 @@ class Vault(context: Context) {
                     val tStore = open(t)
                     val mirror = tStore.groupBySyncKey(group.syncKey) ?: return@runCatching
                     val mirrorMedia = tStore.groupMediaOf(mirror.id)
+                    val mirrorEssence = tStore.groupEssence(mirror.id).mapNotNull { it.media }
                     // 镜像群只是同一段群聊在另一位成员世界里的副本，暗存只留当前世界这一份
                     tStore.deleteGroup(mirror.id, keepTexts = false)
-                    tStore.deleteMedia(mirrorMedia)
+                    tStore.deleteMedia(mirrorMedia + mirrorEssence)
                 }.onFailure { Log.w(TAG, "delete mirror group in world ${t.id} failed", it) }
             }
             true
         }
+
+    /* ------------------------------------------------------------------ 撤回 */
+
+    /**
+     * 能不能撤回：只允许撤回「此刻醒着的账号」发出的消息（本人身份发的，或本人以别人身份代发的），
+     * 且距离发送不超过 5 分钟；AI 或其他账号发出的消息不能撤回。
+     */
+    private fun canRecall(fromMe: Boolean, actorMemberId: Long?, activeId: Long, createdAt: Long): Boolean {
+        if (createdAt <= 0L) return false
+        if (System.currentTimeMillis() - createdAt > RECALL_WINDOW_MS) return false
+        val realSender = actorMemberId ?: if (fromMe) activeId else -1L
+        return realSender == activeId
+    }
+
+    /** 撤回一条私聊消息：本世界与镜像过去的对方世界一起彻底删除（不进暗存），并清理不再被引用的媒体。 */
+    suspend fun recallMessage(messageId: Long): Boolean = withContext(Dispatchers.IO) {
+        val store = _store.value ?: return@withContext false
+        val active = _active.value ?: return@withContext false
+        val m = store.message(messageId) ?: return@withContext false
+        if (!canRecall(m.fromMe, m.actorMemberId, active.id, m.createdAt)) return@withContext false
+        val sync = m.syncId
+        val media = m.media
+        store.deleteMessageHard(m.id)
+        store.cleanupMediaIfUnused(media)
+        if (sync.isNotBlank()) {
+            val conversation = store.conversation(m.conversationId)
+            val contact = conversation?.let { store.contact(it.contactId) }
+            val targetId = contact?.memberId
+            if (targetId != null && targetId != active.id) {
+                memberDao.byId(targetId)?.let { target ->
+                    runCatching {
+                        val ts = open(target)
+                        ts.deleteMessageBySyncId(sync)
+                        ts.cleanupMediaIfUnused(media)
+                    }.onFailure { Log.w(TAG, "recall mirrored message $sync in world $targetId failed", it) }
+                }
+            }
+        }
+        true
+    }
+
+    /** 撤回一条群消息：当前世界与所有同住成员参与者世界的镜像消息一起彻底删除，并清理媒体。 */
+    suspend fun recallGroupMessage(messageId: Long): Boolean = withContext(Dispatchers.IO) {
+        val store = _store.value ?: return@withContext false
+        val active = _active.value ?: return@withContext false
+        val m = store.groupMessage(messageId) ?: return@withContext false
+        if (!canRecall(m.fromMe, m.actorMemberId, active.id, m.createdAt)) return@withContext false
+        val group = store.group(m.groupId) ?: return@withContext false
+        val sync = m.syncId
+        val media = m.media
+        val participants = groupParticipants(store, group)
+        store.deleteGroupMessageHard(m.id)
+        store.cleanupMediaIfUnused(media)
+        if (sync.isNotBlank()) {
+            val allMembers = memberDao.all().associateBy { it.id }
+            for (mid in participants) {
+                if (mid == active.id) continue
+                val t = allMembers[mid] ?: continue
+                runCatching {
+                    val ts = open(t)
+                    ts.deleteGroupMessageBySyncId(sync)
+                    ts.cleanupMediaIfUnused(media)
+                }.onFailure { Log.w(TAG, "recall mirrored group message $sync in world ${t.id} failed", it) }
+            }
+        }
+        true
+    }
+
+    /* ------------------------------------------------------------------ 转发 */
+
+    /** 转发一条私聊消息到指定的私聊会话或群聊（以当前醒着的成员身份发出）。 */
+    suspend fun forwardPrivateMessage(messageId: Long, toGroup: Boolean, targetId: Long): Boolean =
+        withContext(Dispatchers.IO) {
+            val store = _store.value ?: return@withContext false
+            val m = store.message(messageId) ?: return@withContext false
+            deliverForward(store, m.kind, m.text, m.media, m.durationMs, toGroup, targetId)
+        }
+
+    /** 转发一条群消息到指定的私聊会话或群聊（以当前醒着的成员身份发出）。 */
+    suspend fun forwardGroupMessage(messageId: Long, toGroup: Boolean, targetId: Long): Boolean =
+        withContext(Dispatchers.IO) {
+            val store = _store.value ?: return@withContext false
+            val m = store.groupMessage(messageId) ?: return@withContext false
+            deliverForward(store, m.kind, m.text, m.media, m.durationMs, toGroup, targetId)
+        }
+
+    private suspend fun deliverForward(
+        sourceStore: MemberStore,
+        kind: String,
+        text: String,
+        media: String?,
+        durationMs: Int,
+        toGroup: Boolean,
+        targetId: Long,
+    ): Boolean {
+        val content = buildForwardContent(sourceStore, kind, text, media, durationMs) ?: return false
+        return runCatching {
+            if (toGroup) sendGroup(targetId, null, content).isSuccess else send(targetId, null, content).isSuccess
+        }.getOrDefault(false)
+    }
+
+    /** 把原消息内容复制成一份临时文件，交给正常的发送流程；内容无法复制时返回 null。 */
+    private fun buildForwardContent(
+        sourceStore: MemberStore,
+        kind: String,
+        text: String,
+        media: String?,
+        durationMs: Int,
+    ): Content? = when (kind) {
+        Message.KIND_TEXT -> Content.Text(text)
+        Message.KIND_IMAGE -> media?.let { sourceStore.mediaFile(it) }?.takeIf { it.exists() }
+            ?.let { Content.Image(copyFileToCache(it)) }
+        Message.KIND_VIDEO -> media?.let { sourceStore.mediaFile(it) }?.takeIf { it.exists() }?.let { file ->
+            val temp = copyFileToCache(file)
+            Content.Video(temp, durationMs, temp.extension.ifBlank { "mp4" })
+        }
+        Message.KIND_VOICE -> media?.let { sourceStore.mediaFile(it) }?.takeIf { it.exists() }
+            ?.let { Content.Voice(copyFileToCache(it), durationMs) }
+        Message.KIND_FILE -> media?.let { sourceStore.mediaFile(it) }?.takeIf { it.exists() }
+            ?.let { Content.File(copyFileToCache(it), text.ifBlank { "文件" }) }
+        Message.KIND_STICKER -> {
+            val custom = media?.let { sourceStore.mediaFile(it) }?.takeIf { it.exists() }
+            if (custom != null) {
+                Content.Sticker(file = copyFileToCache(custom))
+            } else {
+                Content.builtinStickerId(text)?.let { Content.Sticker(builtinId = it) }
+            }
+        }
+        else -> Content.Text(text)
+    }
+
+    private fun copyFileToCache(source: File): File {
+        val temp = File(app.cacheDir, "fwd_${UUID.randomUUID()}.${source.extension.ifBlank { "bin" }}")
+        source.copyTo(temp, overwrite = true)
+        return temp
+    }
+
+    /* ------------------------------------------------------------------ 群精华 */
+
+    /**
+     * 把一条群消息加入群精华：只有群管理员可以操作；快照发送人与内容（媒体复制到精华子目录），
+     * 并同步到群内所有同住成员参与者世界的镜像群。已加过精华时直接返回 true。
+     */
+    suspend fun addGroupEssence(groupId: Long, messageId: Long): Boolean = withContext(Dispatchers.IO) {
+        val store = _store.value ?: return@withContext false
+        val owner = _active.value ?: return@withContext false
+        val group = store.group(groupId) ?: return@withContext false
+        if (!isGroupAdmin(store, group, owner.id)) return@withContext false
+        val raw = store.groupMessage(messageId) ?: return@withContext false
+        if (raw.status != Message.STATUS_SENT) return@withContext false
+        // 旧版本消息没有 syncId：按需补一个，方便去重、跨世界同步与后续撤回对账
+        val m = if (raw.syncId.isBlank()) {
+            val assigned = raw.copy(syncId = newSyncId())
+            store.setGroupMessageSyncId(raw.id, assigned.syncId)
+            assigned
+        } else {
+            raw
+        }
+        if (store.groupEssenceBySyncId(groupId, m.syncId) != null) return@withContext true
+        val senderContact = m.senderContactId
+            ?.takeIf { it != GroupMessage.EXTERNAL_SENDER }
+            ?.let { store.contact(it) }
+        val senderName = if (m.fromMe) owner.name else senderContact?.name ?: m.senderName.ifBlank { "已离开的成员" }
+        val senderTint = if (m.fromMe) owner.tint else senderContact?.tint ?: m.senderTint.ifBlank { "songyan" }
+        val senderAvatar = if (m.fromMe) owner.avatar else senderContact?.avatar.orEmpty()
+        val essence = GroupEssence(
+            groupId = groupId,
+            syncId = m.syncId,
+            senderName = senderName,
+            senderTint = senderTint,
+            senderAvatar = senderAvatar,
+            kind = m.kind,
+            text = m.text,
+            media = snapshotEssenceMedia(store, m.kind, m.media),
+            durationMs = m.durationMs,
+            messageAt = m.createdAt,
+            markedAt = System.currentTimeMillis(),
+            markedByName = owner.name,
+        )
+        store.insertGroupEssence(essence)
+        mirrorEssenceToParticipants(store, group, essence, owner.id)
+        true
+    }
+
+    /** 把一条群精华移出：只有群管理员可以操作；同步清理所有参与者世界里的同一份精华。 */
+    suspend fun removeGroupEssence(groupId: Long, essenceId: Long): Boolean = withContext(Dispatchers.IO) {
+        val store = _store.value ?: return@withContext false
+        val owner = _active.value ?: return@withContext false
+        val group = store.group(groupId) ?: return@withContext false
+        if (!isGroupAdmin(store, group, owner.id)) return@withContext false
+        val target = store.groupEssenceById(groupId, essenceId) ?: return@withContext false
+        val sync = target.syncId
+        val participants = groupParticipants(store, group)
+        store.deleteGroupEssence(groupId, essenceId)
+        if (sync.isNotBlank()) {
+            val allMembers = memberDao.all().associateBy { it.id }
+            for (mid in participants) {
+                if (mid == owner.id) continue
+                val t = allMembers[mid] ?: continue
+                runCatching {
+                    val ts = open(t)
+                    val mirror = ts.groupBySyncKey(group.syncKey) ?: return@runCatching
+                    ts.deleteGroupEssenceBySyncId(mirror.id, sync)
+                }.onFailure { Log.w(TAG, "remove essence $sync from world ${t.id} failed", it) }
+            }
+        }
+        true
+    }
+
+    /** 精华显示用的媒体：图片/视频/语音/文件/自定义表情都复制一份到 `essence/` 子目录留底。 */
+    private fun snapshotEssenceMedia(store: MemberStore, kind: String, media: String?): String? {
+        if (kind == Message.KIND_TEXT || media.isNullOrBlank()) return null
+        val src = store.mediaFile(media)
+        if (!src.exists()) return null
+        return runCatching { store.copyEssenceMedia(src, src.extension.ifBlank { "bin" }) }.getOrNull()
+    }
+
+    private suspend fun mirrorEssenceToParticipants(
+        sourceStore: MemberStore,
+        group: Group,
+        essence: GroupEssence,
+        sourceOwnerId: Long,
+    ) {
+        val participants = groupParticipants(sourceStore, group)
+        val allMembers = memberDao.all().associateBy { it.id }
+        val sourceFile = essence.media?.let { sourceStore.mediaFile(it) }
+        for (mid in participants) {
+            if (mid == sourceOwnerId) continue
+            val t = allMembers[mid] ?: continue
+            runCatching {
+                val ts = open(t)
+                val mirror = ts.groupBySyncKey(group.syncKey) ?: return@runCatching
+                if (ts.groupEssenceBySyncId(mirror.id, essence.syncId) != null) return@runCatching
+                val media = if (sourceFile != null && sourceFile.exists()) {
+                    ts.copyEssenceMedia(sourceFile, sourceFile.extension.ifBlank { "bin" })
+                } else {
+                    null
+                }
+                ts.insertGroupEssence(essence.copy(id = 0, groupId = mirror.id, media = media))
+            }.onFailure { Log.w(TAG, "mirror essence ${essence.syncId} to world ${t.id} failed", it) }
+        }
+    }
 
     /** 群参与者 = 当前世界成员本人 + 群内对应同住成员（contacts.memberId 非空）的联系人；默认全员群恒为全部成员。 */
     private suspend fun groupParticipants(store: MemberStore, group: Group): Set<Long> {
@@ -1823,6 +2260,13 @@ class Vault(context: Context) {
             contactIds += targetStore.ensureContact(m).id
         }
         if (contactIds.isNotEmpty()) targetStore.addGroupMembers(groupId, contactIds)
+        // 群管理员跟着 syncKey 同步：目标世界里这一份群与源群保持同一组管理员
+        runCatching {
+            val sourceAdmins = sourceStore.groupAdminIds(sourceGroup.id)
+            if (targetStore.groupAdminIds(groupId) != sourceAdmins) {
+                targetStore.setGroupAdmins(groupId, sourceAdmins)
+            }
+        }
         if (created && backfill && sourceGroup.syncKey.isNotEmpty()) {
             val sourceOwner = memberDao.byId(sourceStore.memberId)
             if (sourceOwner != null) {
@@ -1834,9 +2278,26 @@ class Vault(context: Context) {
                             mirrorOneMessageTo(targetStore, target, sourceStore, groupId, m, sender, notify = false)
                         }.onFailure { Log.w(TAG, "backfill group message ${m.id} failed", it) }
                     }
+                copyEssenceToMirror(sourceStore, sourceGroup.id, targetStore, groupId)
             }
         }
         return groupId
+    }
+
+    /** 把源群已有的精华（含媒体副本）补到新建的镜像群里，避免新加入的成员看不到旧精华。 */
+    private suspend fun copyEssenceToMirror(sourceStore: MemberStore, sourceGroupId: Long, targetStore: MemberStore, targetGroupId: Long) {
+        sourceStore.groupEssence(sourceGroupId).forEach { e ->
+            runCatching {
+                if (targetStore.groupEssenceBySyncId(targetGroupId, e.syncId) != null) return@runCatching
+                val src = e.media?.let { sourceStore.mediaFile(it) }
+                val media = if (src != null && src.exists()) {
+                    targetStore.copyEssenceMedia(src, src.extension.ifBlank { "bin" })
+                } else {
+                    null
+                }
+                targetStore.insertGroupEssence(e.copy(id = 0, groupId = targetGroupId, media = media))
+            }.onFailure { Log.w(TAG, "copy essence ${e.syncId} to world ${targetStore.memberId} failed", it) }
+        }
     }
 
     /**
@@ -1934,6 +2395,10 @@ class Vault(context: Context) {
             mentionMe = flags.mentionMe,
             mentionRead = flags.mentionRead,
             mentionName = flags.mentionName,
+            quoteText = message.quoteText,
+            syncId = message.syncId,
+            actorName = message.actorName,
+            actorMemberId = message.actorMemberId,
         )
         if (notify && flags.mentionMe) {
             val targetGroup = targetStore.group(targetGroupId)
@@ -2017,6 +2482,9 @@ class Vault(context: Context) {
             unread = fromContact,
             quoteText = message.quoteText,
             mentions = message.mentions,
+            syncId = message.syncId,
+            actorName = message.actorName,
+            actorMemberId = message.actorMemberId,
         )
     }
 
@@ -2063,6 +2531,9 @@ class Vault(context: Context) {
         /** 成员住满这么久（7 天）之后，请离必须先在全员群投票定案为同意。 */
         const val REMOVAL_VOTE_AGE_MS = 7L * 24 * 3600 * 1000
 
+        /** 长按消息可撤回的时间窗口：发送后 5 分钟内。 */
+        const val RECALL_WINDOW_MS = 5L * 60 * 1000
+
         /** 账号密码的存储形式：SHA-256 十六进制小写字符串。 */
         fun hashPassword(password: String): String {
             val digest = MessageDigest.getInstance("SHA-256").digest(password.toByteArray(Charsets.UTF_8))
@@ -2080,5 +2551,6 @@ class Vault(context: Context) {
         private const val KEY_NOTIFY_MENTION = "notify_mention"
         private const val KEY_NOTIFY_AI_MESSAGE = "notify_ai_message"
         private const val KEY_NOTIFY_PERM_ASKED = "notify_perm_asked"
+        private const val KEY_SHOW_ATTRIBUTION = "show_attribution_line"
     }
 }

@@ -605,22 +605,6 @@ fun SectionTitle(text: String, modifier: Modifier = Modifier) {
     )
 }
 
-@Composable
-fun InfoBanner(text: String, modifier: Modifier = Modifier) {
-    val q = LocalQ.current
-    Row(
-        modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(q.soft)
-            .padding(13.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Icon(QIcons.info, contentDescription = null, tint = q.primary, modifier = Modifier.size(18.dp))
-        Text(text, style = QType.small, color = q.onContainer)
-    }
-}
-
 /** 把媒体目录里的图片读成位图（带缓存）；targetPx 控制解码尺寸，头像之类小图可以传小一点。 */
 @Composable
 fun rememberBitmap(file: File?, targetPx: Int = 1440): State<Bitmap?> =

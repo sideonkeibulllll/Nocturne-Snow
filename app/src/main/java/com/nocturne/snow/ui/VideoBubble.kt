@@ -2,10 +2,12 @@ package com.nocturne.snow.ui
 
 import android.graphics.Bitmap
 import android.widget.VideoView
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -87,6 +89,7 @@ internal fun rememberVideoThumbnail(file: File?): State<Bitmap?> {
  * 私聊与群聊共用的视频气泡：首帧缩略图 + 居中播放按钮 + 右下角时长；
  * 发送中显示进度圈，失败显示「没发出去」与可点的「重发」；点开进入应用内全屏播放器。
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun VideoBubble(
     media: String?,
@@ -97,6 +100,7 @@ internal fun VideoBubble(
     canRetry: Boolean,
     onRetry: () -> Unit,
     onOpen: (File) -> Unit,
+    onLongPress: (() -> Unit)? = null,
 ) {
     val q = LocalQ.current
     val file = remember(media, status, store) {
@@ -113,7 +117,13 @@ internal fun VideoBubble(
         Box(
             Modifier
                 .size(220.dp, 150.dp)
-                .clickable { onOpen(file) },
+                .then(
+                    if (onLongPress != null) {
+                        Modifier.combinedClickable(onClick = { onOpen(file) }, onLongClick = onLongPress)
+                    } else {
+                        Modifier.clickable { onOpen(file) }
+                    },
+                ),
             contentAlignment = Alignment.Center,
         ) {
             val bmp = thumb

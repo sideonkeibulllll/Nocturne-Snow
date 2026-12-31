@@ -78,6 +78,7 @@ fun SettingsScreen(
     onBack: () -> Unit,
     onOpenKept: () -> Unit = {},
     onOpenAiSettings: () -> Unit = {},
+    onOpenAbout: () -> Unit = {},
 ) {
     val q = LocalQ.current
     val context = LocalContext.current
@@ -85,6 +86,7 @@ fun SettingsScreen(
     val systemName by vault.systemName.collectAsStateWithLifecycle()
     val secure by vault.secure.collectAsStateWithLifecycle()
     val gate by vault.gate.collectAsStateWithLifecycle()
+    val showAttribution by vault.showAttribution.collectAsStateWithLifecycle()
     val members by vault.members.collectAsStateWithLifecycle()
     val keptCount by vault.observeKeptCount().collectAsStateWithLifecycle(initialValue = 0)
     val versionName = remember {
@@ -209,11 +211,6 @@ fun SettingsScreen(
                             Icon(QIcons.chevronRight, contentDescription = "打开 AI 设置", tint = q.inkFaint, modifier = Modifier.size(18.dp))
                         }
                     }
-                } else {
-                    InfoBanner(
-                        "AI 成员的配置：切换到 AI 身份后在这里设置。",
-                        Modifier.padding(horizontal = 20.dp).padding(top = 16.dp),
-                    )
                 }
 
                 // 个性化外观：属于当前醒着的这位成员
@@ -420,6 +417,16 @@ fun SettingsScreen(
                     }
                 }
 
+                // 聊天归属：代发归属记录始终秘密保存，这里只控制是否在消息下方展示
+                SectionTitle("聊天与归属", Modifier.padding(horizontal = 4.dp))
+                Panel(Modifier.padding(horizontal = 20.dp), padding = 16.dp) {
+                    SwitchRow(
+                        "在消息下方显示代发归属",
+                        "以别人身份说话时，消息会秘密记下实际是哪个账号代发的；打开后气泡时间下方多一行归属小字。默认关闭。",
+                        showAttribution,
+                    ) { vault.setShowAttribution(it) }
+                }
+
                 // 隐私守护：全局开关，沿用原有行为
                 SectionTitle("隐私守护", Modifier.padding(horizontal = 4.dp))
                 Panel(Modifier.padding(horizontal = 20.dp), padding = 16.dp) {
@@ -518,26 +525,35 @@ fun SettingsScreen(
                     )
                 }
 
-                // 关于：版本号动态读取，附隐私说明
+                // 关于：版本号动态读取；点进去看这个应用的各种特殊机制
                 SectionTitle("关于", Modifier.padding(horizontal = 4.dp))
                 Panel(Modifier.padding(horizontal = 20.dp), padding = 16.dp) {
-                    Text(
-                        if (versionName != null) "长夜听雪 · Nocturne Snow $versionName" else "长夜听雪 · Nocturne Snow",
-                        style = QType.sub,
-                        color = q.ink,
-                    )
-                    Text(
-                        "本地自用 · 多重人格聊天空间",
-                        style = QType.small,
-                        color = q.inkFaint,
-                        modifier = Modifier.padding(top = 4.dp),
-                    )
+                    Row(
+                        Modifier.fillMaxWidth().clickable(onClick = onOpenAbout),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                if (versionName != null) "长夜听雪 · Nocturne Snow $versionName" else "长夜听雪 · Nocturne Snow",
+                                style = QType.sub,
+                                color = q.ink,
+                            )
+                            Text(
+                                "本地自用 · 多重人格聊天空间",
+                                style = QType.small,
+                                color = q.inkFaint,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                            Text(
+                                "特殊机制与隐私说明",
+                                style = QType.small,
+                                color = q.primary,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
+                        }
+                        Icon(QIcons.chevronRight, contentDescription = "查看特殊机制与隐私说明", tint = q.inkFaint, modifier = Modifier.size(18.dp))
+                    }
                 }
-                InfoBanner(
-                    "日常聊天、图片与录音都只留在本机，各成员之间互不相通。" +
-                        "AI 对话会把必要内容发送到你配置的模型服务（默认是本机记忆库端点）；除此之外，应用不会上传任何数据。",
-                    Modifier.padding(horizontal = 20.dp).padding(top = 12.dp),
-                )
                 Spacer(Modifier.height(28.dp))
             }
         }
